@@ -2,7 +2,6 @@ package com.example.tts
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -16,6 +15,7 @@ import com.example.data.model.NeuralDownloadState
 import com.example.data.model.PdfLine
 import com.example.data.model.TtsBackendMode
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
@@ -50,11 +50,31 @@ data class TtsUiState(
     val activePageIndex: Int = 0,
     val activeLineIndex: Int = 0,
     val activeLineText: String = "",
+    val activePhraseText: String = "",
     val activeCharStart: Int = 0,
     val activeCharEnd: Int = 0,
     val hasWordRangeTracking: Boolean = false,
     val offlineVoices: List<DeviceOfflineVoice> = emptyList(),
     val errorMessage: String? = null
+)
+
+private data class PhraseSlice(
+    val pageIndex: Int,
+    val lineIndex: Int,
+    val line: PdfLine,
+    val phraseStartChar: Int,
+    val phraseEndChar: Int,
+    val strippedHyphen: Boolean
+)
+
+private data class SpeechPhraseSegment(
+    val segmentId: Long,
+    val firstPageIndex: Int,
+    val firstLineIndex: Int,
+    val lastPageIndex: Int,
+    val lastLineIndex: Int,
+    val combinedText: String,
+    val slices: List<PhraseSlice>
 )
 
 class OfflineTtsEngine(private val context: Context) {
@@ -76,6 +96,9 @@ class OfflineTtsEngine(private val context: Context) {
     private var onLineChangedCallback: ((Int, Int) -> Unit)? = null
 
     private val sessionCounter = AtomicLong(0L)
+    private val segmentCounter = AtomicLong(0L)
+    private val activeSegments = ConcurrentHashMap<Long, SpeechPhraseSegment>()
+
     @Volatile
     private var activeSessionId: Long = 0L
     private var lastQueuedPageIndex: Int = 0
@@ -86,6 +109,7 @@ class OfflineTtsEngine(private val context: Context) {
     private var pendingDeviceStart: Pair<Int, Int>? = null
     private var pendingDevicePreview: Triple<DeviceOfflineVoice?, Float, Float>? = null
     private var lineAdvanceWatchdogJob: Job? = null
+    private var phraseSyncFallbackJob: Job? = null
     private var delayedVoiceRefreshJob: Job? = null
 
     private var currentBackendMode: TtsBackendMode = TtsBackendMode.DEVICE_PREFERRED
@@ -94,6 +118,8 @@ class OfflineTtsEngine(private val context: Context) {
     private var currentNeuralVoiceId: String = ""
     private var currentRate: Float = 1.0f
     private var currentPitch: Float = 1.0f
+    private var currentPhraseMode: Boolean = true
+    private var currentTimingSyncMultiplier: Float = 1.0f
 
     private var neuralPlaybackJob: Job? = null
     private var neuralPreviewJob: Job? = null
@@ -110,6 +136,7 @@ class OfflineTtsEngine(private val context: Context) {
     private fun initDeviceTts(enginePackage: String) {
         isDeviceTtsInitialized = false
         lineAdvanceWatchdogJob?.cancel()
+        phraseSyncFallbackJob?.cancel()
         delayedVoiceRefreshJob?.cancel()
         runCatching { tts?.shutdown() }
         tts = null
@@ -150,7 +177,6 @@ class OfflineTtsEngine(private val context: Context) {
                     previewDeviceVoice(pendingPreview.first, pendingPreview.second, pendingPreview.third)
                 }
             } else if (enginePackage.isNotBlank()) {
-                // Fall back cleanly to system default if custom engine failed to bind
                 currentPreferredEnginePkg = ""
                 initDeviceTts(enginePackage = "")
             } else {
@@ -191,47 +217,82 @@ class OfflineTtsEngine(private val context: Context) {
             override fun onStart(utteranceId: String?) {
                 val parsed = parseUtteranceId(utteranceId) ?: return
                 if (parsed.sessionId != activeSessionId) return
+                val segment = activeSegments[parsed.segmentId] ?: return
                 lineAdvanceWatchdogJob?.cancel()
+                phraseSyncFallbackJob?.cancel()
 
-                val lines = currentPagesProvider?.invoke(parsed.pageIndex).orEmpty()
-                val line = lines.getOrNull(parsed.lineIndex)
-                val speechText = line?.speechText.orEmpty()
+                val firstSlice = segment.slices.first()
+                val speechText = firstSlice.line.speechText
                 val firstWordEnd = findWordBounds(speechText).firstOrNull()?.second ?: 0
 
                 _state.update {
                     it.copy(
                         playbackState = TtsPlaybackState.PLAYING,
-                        activePageIndex = parsed.pageIndex,
-                        activeLineIndex = parsed.lineIndex,
+                        activePageIndex = firstSlice.pageIndex,
+                        activeLineIndex = firstSlice.lineIndex,
                         activeLineText = speechText,
+                        activePhraseText = segment.combinedText,
                         activeCharStart = 0,
                         activeCharEnd = firstWordEnd,
                         hasWordRangeTracking = false
                     )
                 }
                 consecutiveErrors = 0
-                onLineChangedCallback?.invoke(parsed.pageIndex, parsed.lineIndex)
+                onLineChangedCallback?.invoke(firstSlice.pageIndex, firstSlice.lineIndex)
                 topUpLookaheadQueue()
+                startDevicePhraseFallbackTicker(parsed.sessionId, segment)
             }
 
             override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
                 val parsed = parseUtteranceId(utteranceId) ?: return
                 if (parsed.sessionId != activeSessionId) return
+                val segment = activeSegments[parsed.segmentId] ?: return
                 if (start < 0 || end <= start) return
+
+                // Real range callbacks arrived — disable the blind timer immediately
+                phraseSyncFallbackJob?.cancel()
+
+                val matchedSlice = segment.slices.firstOrNull { slice ->
+                    start < slice.phraseEndChar && end > slice.phraseStartChar
+                } ?: segment.slices.lastOrNull { start >= it.phraseStartChar }
+                    ?: segment.slices.first()
+
+                val rawLineText = matchedSlice.line.speechText
+                val localStart = (start - matchedSlice.phraseStartChar).coerceIn(0, rawLineText.length)
+                val localEnd = (end - matchedSlice.phraseStartChar).coerceIn(localStart, rawLineText.length)
+
+                val prev = _state.value
+                val lineChanged = prev.activePageIndex != matchedSlice.pageIndex ||
+                    prev.activeLineIndex != matchedSlice.lineIndex
+
+                if (lineChanged && matchedSlice.pageIndex > prev.activePageIndex) {
+                    onPageCompletedCallback?.invoke(matchedSlice.pageIndex)
+                }
+
                 _state.update {
                     it.copy(
-                        activeCharStart = start,
-                        activeCharEnd = end,
+                        activePageIndex = matchedSlice.pageIndex,
+                        activeLineIndex = matchedSlice.lineIndex,
+                        activeLineText = rawLineText,
+                        activePhraseText = segment.combinedText,
+                        activeCharStart = localStart,
+                        activeCharEnd = localEnd,
                         hasWordRangeTracking = true
                     )
+                }
+
+                if (lineChanged) {
+                    onLineChangedCallback?.invoke(matchedSlice.pageIndex, matchedSlice.lineIndex)
                 }
             }
 
             override fun onDone(utteranceId: String?) {
                 val parsed = parseUtteranceId(utteranceId) ?: return
                 if (parsed.sessionId != activeSessionId) return
+                phraseSyncFallbackJob?.cancel()
+                val segment = activeSegments.remove(parsed.segmentId) ?: return
 
-                val nextPos = findNextSpeakablePosition(parsed.pageIndex, parsed.lineIndex + 1)
+                val nextPos = findNextSpeakablePosition(segment.lastPageIndex, segment.lastLineIndex + 1)
                 if (nextPos == null) {
                     _state.update {
                         it.copy(
@@ -242,14 +303,14 @@ class OfflineTtsEngine(private val context: Context) {
                         )
                     }
                 } else {
-                    if (nextPos.first > parsed.pageIndex) {
+                    if (nextPos.first > segment.lastPageIndex) {
                         onPageCompletedCallback?.invoke(nextPos.first)
                     }
                     topUpLookaheadQueue()
                     scheduleLineAdvanceRecovery(
                         sessionId = parsed.sessionId,
-                        completedPage = parsed.pageIndex,
-                        completedLine = parsed.lineIndex,
+                        completedLastPage = segment.lastPageIndex,
+                        completedLastLine = segment.lastLineIndex,
                         nextPage = nextPos.first,
                         nextLine = nextPos.second
                     )
@@ -267,6 +328,58 @@ class OfflineTtsEngine(private val context: Context) {
         })
     }
 
+    private fun startDevicePhraseFallbackTicker(
+        sessionId: Long,
+        segment: SpeechPhraseSegment
+    ) {
+        if (segment.slices.size <= 1) return
+        phraseSyncFallbackJob?.cancel()
+        phraseSyncFallbackJob = scope.launch {
+            // Give engines like Google TTS a moment to emit real onRangeStart callbacks
+            delay(280L)
+            if (!isActive || activeSessionId != sessionId) return@launch
+            if (_state.value.hasWordRangeTracking) return@launch
+
+            val effectiveSpeed = (currentRate * currentTimingSyncMultiplier).coerceIn(0.45f, 2.60f)
+            val msPerChar = 58f / effectiveSpeed
+            var elapsedInitial = 280L
+
+            for (idx in 0 until segment.slices.lastIndex) {
+                if (!isActive || activeSessionId != sessionId) return@launch
+                if (_state.value.hasWordRangeTracking) return@launch
+
+                val slice = segment.slices[idx]
+                val lineDurationMs = ((slice.line.speechText.length * msPerChar) + 90f)
+                    .toLong()
+                    .coerceIn(320L, 4500L)
+                val waitMs = if (idx == 0) (lineDurationMs - elapsedInitial).coerceAtLeast(180L) else lineDurationMs
+                elapsedInitial = 0L
+                delay(waitMs)
+
+                if (!isActive || activeSessionId != sessionId) return@launch
+                if (_state.value.hasWordRangeTracking) return@launch
+
+                val nextSlice = segment.slices[idx + 1]
+                val firstWordEnd = findWordBounds(nextSlice.line.speechText).firstOrNull()?.second ?: 0
+                if (nextSlice.pageIndex > slice.pageIndex) {
+                    onPageCompletedCallback?.invoke(nextSlice.pageIndex)
+                }
+                _state.update {
+                    it.copy(
+                        activePageIndex = nextSlice.pageIndex,
+                        activeLineIndex = nextSlice.lineIndex,
+                        activeLineText = nextSlice.line.speechText,
+                        activePhraseText = segment.combinedText,
+                        activeCharStart = 0,
+                        activeCharEnd = firstWordEnd,
+                        hasWordRangeTracking = false
+                    )
+                }
+                onLineChangedCallback?.invoke(nextSlice.pageIndex, nextSlice.lineIndex)
+            }
+        }
+    }
+
     private fun handleUtteranceError(utteranceId: String?, errorCode: Int?) {
         if (utteranceId?.startsWith("preview_") == true) {
             val detail = errorCode?.let { " (code $it)" }.orEmpty()
@@ -279,9 +392,11 @@ class OfflineTtsEngine(private val context: Context) {
         }
         val parsed = parseUtteranceId(utteranceId) ?: return
         if (parsed.sessionId != activeSessionId) return
+        phraseSyncFallbackJob?.cancel()
+        val segment = activeSegments.remove(parsed.segmentId) ?: return
         consecutiveErrors++
         val nextPos = if (consecutiveErrors < 3) {
-            findNextSpeakablePosition(parsed.pageIndex, parsed.lineIndex + 1)
+            findNextSpeakablePosition(segment.lastPageIndex, segment.lastLineIndex + 1)
         } else {
             null
         }
@@ -292,7 +407,7 @@ class OfflineTtsEngine(private val context: Context) {
                 it.copy(
                     playbackState = TtsPlaybackState.IDLE,
                     hasWordRangeTracking = false,
-                    errorMessage = "Unable to speak line with the selected device voice."
+                    errorMessage = "Unable to speak phrase with the selected device voice."
                 )
             }
         }
@@ -300,8 +415,8 @@ class OfflineTtsEngine(private val context: Context) {
 
     private fun scheduleLineAdvanceRecovery(
         sessionId: Long,
-        completedPage: Int,
-        completedLine: Int,
+        completedLastPage: Int,
+        completedLastLine: Int,
         nextPage: Int,
         nextLine: Int
     ) {
@@ -310,14 +425,14 @@ class OfflineTtsEngine(private val context: Context) {
             delay(650L)
             if (!isActive || activeSessionId != sessionId) return@launch
             val current = _state.value
-            val stillStuckOnCompletedLine = current.playbackState == TtsPlaybackState.PLAYING &&
-                current.activePageIndex == completedPage &&
-                current.activeLineIndex == completedLine
+            val stillBeforeNext = current.playbackState == TtsPlaybackState.PLAYING &&
+                (current.activePageIndex < completedLastPage ||
+                    (current.activePageIndex == completedLastPage && current.activeLineIndex <= completedLastLine))
             val engineIdle = runCatching { tts?.isSpeaking != true }.getOrDefault(false)
-            if (stillStuckOnCompletedLine && engineIdle) {
+            if (stillBeforeNext && engineIdle) {
                 lastQueuedPageIndex = nextPage
                 lastQueuedLineIndex = nextLine - 1
-                queueNextLines(flushFirst = true, maxToQueue = 2)
+                queueNextPhrases(flushFirst = true, maxToQueue = 2)
             }
         }
     }
@@ -440,12 +555,15 @@ class OfflineTtsEngine(private val context: Context) {
         rawVoiceName: String,
         neuralVoiceId: String,
         rate: Float,
-        pitch: Float
+        pitch: Float,
+        phraseModeEnabled: Boolean = true,
+        timingSyncMultiplier: Float = 1.0f
     ) {
         val engineChanged = preferredEnginePackage != (initializedEnginePackage ?: "")
         val modeChanged = backendMode != currentBackendMode
         val neuralChanged = neuralVoiceId != currentNeuralVoiceId
         val voiceChanged = rawVoiceName != currentRawVoiceName
+        val phraseChanged = phraseModeEnabled != currentPhraseMode
         val clampedRate = rate.coerceIn(0.50f, 2.00f)
         val clampedPitch = pitch.coerceIn(0.85f, 1.15f)
         val rateOrPitchChanged = clampedRate != currentRate || clampedPitch != currentPitch
@@ -456,6 +574,8 @@ class OfflineTtsEngine(private val context: Context) {
         currentNeuralVoiceId = neuralVoiceId
         currentRate = clampedRate
         currentPitch = clampedPitch
+        currentPhraseMode = phraseModeEnabled
+        currentTimingSyncMultiplier = timingSyncMultiplier.coerceIn(0.70f, 1.40f)
 
         if (engineChanged) {
             initDeviceTts(preferredEnginePackage)
@@ -464,7 +584,7 @@ class OfflineTtsEngine(private val context: Context) {
         }
         refreshEngineReadiness()
 
-        if ((modeChanged || neuralChanged || voiceChanged || engineChanged) &&
+        if ((modeChanged || neuralChanged || voiceChanged || engineChanged || phraseChanged) &&
             _state.value.playbackState == TtsPlaybackState.PLAYING
         ) {
             val page = _state.value.activePageIndex
@@ -537,9 +657,9 @@ class OfflineTtsEngine(private val context: Context) {
         engine.setPitch(currentPitch)
 
         val phrase = if (voice?.accentTag == "UK") {
-            "Hello. You are listening to your device text-to-speech reader in British English."
+            "Hello. You are listening to your device text-to-speech reader in British English, reading complete phrases naturally."
         } else {
-            "Hello. You are listening to your device text-to-speech reader, ready to read your PDF word by word."
+            "Hello. You are listening to your device text-to-speech reader, tuned for smooth phrase-by-phrase narration."
         }
         val params = Bundle().apply {
             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "preview_device")
@@ -590,6 +710,7 @@ class OfflineTtsEngine(private val context: Context) {
                     samples = audio.samples,
                     sampleRate = audio.sampleRate,
                     speechText = spec.samplePhrase,
+                    segment = null,
                     emitWordTiming = false
                 )
             } catch (cancel: CancellationException) {
@@ -632,7 +753,6 @@ class OfflineTtsEngine(private val context: Context) {
                 startNeuralReading(startPos.first, startPos.second)
                 return
             } else {
-                // Fall back gracefully if model isn't downloaded yet
                 _state.update {
                     it.copy(
                         errorMessage = "Selected neural model is not downloaded. Using device TTS reader."
@@ -657,8 +777,10 @@ class OfflineTtsEngine(private val context: Context) {
         }
         stopNeuralOnly()
         lineAdvanceWatchdogJob?.cancel()
+        phraseSyncFallbackJob?.cancel()
 
-        val firstLine = currentPagesProvider?.invoke(startPage)?.getOrNull(startLine) ?: return
+        val initialSegment = buildPhraseSegment(startPage, startLine) ?: return
+        val firstLine = initialSegment.slices.first().line
         val firstWordEnd = findWordBounds(firstLine.speechText).firstOrNull()?.second ?: 0
 
         if (!isDeviceTtsInitialized) {
@@ -669,6 +791,7 @@ class OfflineTtsEngine(private val context: Context) {
                     activePageIndex = startPage,
                     activeLineIndex = startLine,
                     activeLineText = firstLine.speechText,
+                    activePhraseText = initialSegment.combinedText,
                     activeCharStart = 0,
                     activeCharEnd = firstWordEnd,
                     hasWordRangeTracking = false,
@@ -681,6 +804,7 @@ class OfflineTtsEngine(private val context: Context) {
         pendingDeviceStart = null
         applyDeviceVoiceConfiguration()
 
+        activeSegments.clear()
         activeSessionId = sessionCounter.incrementAndGet()
         lastQueuedPageIndex = startPage
         lastQueuedLineIndex = startLine - 1
@@ -692,6 +816,7 @@ class OfflineTtsEngine(private val context: Context) {
                 activePageIndex = startPage,
                 activeLineIndex = startLine,
                 activeLineText = firstLine.speechText,
+                activePhraseText = initialSegment.combinedText,
                 activeCharStart = 0,
                 activeCharEnd = firstWordEnd,
                 hasWordRangeTracking = false,
@@ -700,7 +825,7 @@ class OfflineTtsEngine(private val context: Context) {
         }
         onLineChangedCallback?.invoke(startPage, startLine)
 
-        val queuedOk = queueNextLines(flushFirst = true, maxToQueue = 2)
+        val queuedOk = queueNextPhrases(flushFirst = true, maxToQueue = 2)
         if (!queuedOk) {
             _state.update {
                 it.copy(
@@ -715,6 +840,8 @@ class OfflineTtsEngine(private val context: Context) {
     private fun startNeuralReading(startPage: Int, startLine: Int) {
         tts?.stop()
         stopNeuralOnly()
+        phraseSyncFallbackJob?.cancel()
+        activeSegments.clear()
 
         val modelId = currentNeuralVoiceId
         val newSession = sessionCounter.incrementAndGet()
@@ -728,6 +855,7 @@ class OfflineTtsEngine(private val context: Context) {
                 activePageIndex = startPage,
                 activeLineIndex = startLine,
                 activeLineText = firstLine.speechText,
+                activePhraseText = firstLine.speechText,
                 activeCharStart = 0,
                 activeCharEnd = firstWordEnd,
                 hasWordRangeTracking = true,
@@ -751,11 +879,11 @@ class OfflineTtsEngine(private val context: Context) {
 
                 var cursorPage = startPage
                 var cursorLine = startLine
-                var lookaheadLine: PdfLine? = null
+                var lookaheadKey: Pair<Int, Int>? = null
 
                 while (isActive && activeSessionId == newSession) {
-                    val pos = findNextSpeakablePosition(cursorPage, cursorLine)
-                    if (pos == null) {
+                    val segment = buildPhraseSegment(cursorPage, cursorLine)
+                    if (segment == null) {
                         _state.update {
                             it.copy(
                                 playbackState = TtsPlaybackState.IDLE,
@@ -767,30 +895,29 @@ class OfflineTtsEngine(private val context: Context) {
                         break
                     }
 
-                    val item = currentPagesProvider?.invoke(pos.first)?.getOrNull(pos.second) ?: break
-                    if (pos.first != cursorPage && cursorPage < pos.first) {
-                        onPageCompletedCallback?.invoke(pos.first)
+                    val firstSlice = segment.slices.first()
+                    if (firstSlice.pageIndex != cursorPage && cursorPage < firstSlice.pageIndex) {
+                        onPageCompletedCallback?.invoke(firstSlice.pageIndex)
                     }
 
-                    val wordBounds = findWordBounds(item.speechText)
+                    val wordBounds = findWordBounds(firstSlice.line.speechText)
                     val initialEnd = wordBounds.firstOrNull()?.second ?: 0
                     _state.update {
                         it.copy(
                             playbackState = TtsPlaybackState.PLAYING,
-                            activePageIndex = item.pageIndex,
-                            activeLineIndex = item.lineIndex,
-                            activeLineText = item.speechText,
+                            activePageIndex = firstSlice.pageIndex,
+                            activeLineIndex = firstSlice.lineIndex,
+                            activeLineText = firstSlice.line.speechText,
+                            activePhraseText = segment.combinedText,
                             activeCharStart = 0,
                             activeCharEnd = initialEnd
                         )
                     }
-                    onLineChangedCallback?.invoke(item.pageIndex, item.lineIndex)
+                    onLineChangedCallback?.invoke(firstSlice.pageIndex, firstSlice.lineIndex)
 
-                    val cleanSpeechText = sanitizeNeuralSpeechText(item.speechText)
-                    val (samples, sampleRate) = if (lookaheadLine?.pageIndex == item.pageIndex &&
-                        lookaheadLine?.lineIndex == item.lineIndex &&
-                        lookaheadJob != null
-                    ) {
+                    val cleanSpeechText = sanitizeNeuralSpeechText(segment.combinedText)
+                    val currentKey = segment.firstPageIndex to segment.firstLineIndex
+                    val (samples, sampleRate) = if (lookaheadKey == currentKey && lookaheadJob != null) {
                         lookaheadJob.await()
                     } else {
                         lookaheadJob?.cancel()
@@ -806,14 +933,12 @@ class OfflineTtsEngine(private val context: Context) {
                         }
                     }
 
-                    // Pre-synthesize the next line while current line plays
-                    val nextPos = findNextSpeakablePosition(pos.first, pos.second + 1)
-                    val nextItem = nextPos?.let { np ->
-                        currentPagesProvider?.invoke(np.first)?.getOrNull(np.second)
-                    }
-                    val nextSpeechText = nextItem?.let { sanitizeNeuralSpeechText(it.speechText) }.orEmpty()
-                    if (nextItem != null && nextSpeechText.isNotBlank()) {
-                        lookaheadLine = nextItem
+                    // Pre-synthesize the next complete phrase while current phrase plays
+                    val nextPos = findNextSpeakablePosition(segment.lastPageIndex, segment.lastLineIndex + 1)
+                    val nextSegment = nextPos?.let { buildPhraseSegment(it.first, it.second) }
+                    val nextSpeechText = nextSegment?.let { sanitizeNeuralSpeechText(it.combinedText) }.orEmpty()
+                    if (nextSegment != null && nextSpeechText.isNotBlank()) {
+                        lookaheadKey = nextSegment.firstPageIndex to nextSegment.firstLineIndex
                         lookaheadJob = async {
                             val gen = offlineTts.generate(
                                 text = nextSpeechText,
@@ -823,7 +948,7 @@ class OfflineTtsEngine(private val context: Context) {
                             gen.samples to gen.sampleRate
                         }
                     } else {
-                        lookaheadLine = null
+                        lookaheadKey = null
                         lookaheadJob = null
                     }
 
@@ -832,31 +957,28 @@ class OfflineTtsEngine(private val context: Context) {
                     playAudioSamples(
                         samples = samples,
                         sampleRate = sampleRate,
-                        speechText = item.speechText,
+                        speechText = segment.combinedText,
+                        segment = segment,
                         emitWordTiming = true
                     )
 
-                    val currentLines = currentPagesProvider?.invoke(pos.first).orEmpty()
-                    if (pos.second >= currentLines.lastIndex) {
-                        val nextNonEmpty = findNextNonEmptyPage(pos.first + 1)
-                        if (nextNonEmpty == null) {
-                            _state.update {
-                                it.copy(
-                                    playbackState = TtsPlaybackState.IDLE,
-                                    activeCharStart = 0,
-                                    activeCharEnd = 0,
-                                    hasWordRangeTracking = false
-                                )
-                            }
-                            break
-                        } else {
-                            onPageCompletedCallback?.invoke(nextNonEmpty)
-                            cursorPage = nextNonEmpty
-                            cursorLine = 0
+                    val afterPos = findNextSpeakablePosition(segment.lastPageIndex, segment.lastLineIndex + 1)
+                    if (afterPos == null) {
+                        _state.update {
+                            it.copy(
+                                playbackState = TtsPlaybackState.IDLE,
+                                activeCharStart = 0,
+                                activeCharEnd = 0,
+                                hasWordRangeTracking = false
+                            )
                         }
+                        break
                     } else {
-                        cursorPage = pos.first
-                        cursorLine = pos.second + 1
+                        if (afterPos.first > segment.lastPageIndex) {
+                            onPageCompletedCallback?.invoke(afterPos.first)
+                        }
+                        cursorPage = afterPos.first
+                        cursorLine = afterPos.second
                     }
                 }
             } catch (cancel: CancellationException) {
@@ -886,6 +1008,7 @@ class OfflineTtsEngine(private val context: Context) {
         samples: FloatArray,
         sampleRate: Int,
         speechText: String,
+        segment: SpeechPhraseSegment?,
         emitWordTiming: Boolean
     ) {
         if (samples.isEmpty() || sampleRate <= 0) return
@@ -933,15 +1056,14 @@ class OfflineTtsEngine(private val context: Context) {
                 if (written <= 0) break
                 offset += written
                 if (emitWordTiming && wordTimeline.isNotEmpty()) {
-                    emitWordForHead(track.playbackHeadPosition, totalSamples, wordTimeline)
+                    emitWordForHead(track.playbackHeadPosition, totalSamples, wordTimeline, segment)
                 }
             }
 
-            // Wait for audio buffer drain while tracking exact word head position
             while (coroutineContext.isActive) {
                 val head = track.playbackHeadPosition
                 if (emitWordTiming && wordTimeline.isNotEmpty()) {
-                    emitWordForHead(head, totalSamples, wordTimeline)
+                    emitWordForHead(head, totalSamples, wordTimeline, segment)
                 }
                 if (head >= totalSamples - 128 || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     break
@@ -963,13 +1085,52 @@ class OfflineTtsEngine(private val context: Context) {
     private fun emitWordForHead(
         playbackHeadSamples: Int,
         totalSamples: Int,
-        timeline: List<WeightedWord>
+        timeline: List<WeightedWord>,
+        segment: SpeechPhraseSegment?
     ) {
         if (totalSamples <= 0 || timeline.isEmpty()) return
         val progress = (playbackHeadSamples.toFloat() / totalSamples.toFloat()).coerceIn(0f, 0.9999f)
         val matched = timeline.firstOrNull { progress < it.endFraction } ?: timeline.last()
         val current = _state.value
-        if (current.activeCharStart != matched.startChar ||
+
+        if (segment != null) {
+            val matchedSlice = segment.slices.firstOrNull { slice ->
+                matched.startChar < slice.phraseEndChar && matched.endChar > slice.phraseStartChar
+            } ?: segment.slices.lastOrNull { matched.startChar >= it.phraseStartChar }
+                ?: segment.slices.first()
+
+            val lineText = matchedSlice.line.speechText
+            val localStart = (matched.startChar - matchedSlice.phraseStartChar).coerceIn(0, lineText.length)
+            val localEnd = (matched.endChar - matchedSlice.phraseStartChar).coerceIn(localStart, lineText.length)
+
+            val lineChanged = current.activePageIndex != matchedSlice.pageIndex ||
+                current.activeLineIndex != matchedSlice.lineIndex
+
+            if (lineChanged && matchedSlice.pageIndex > current.activePageIndex) {
+                onPageCompletedCallback?.invoke(matchedSlice.pageIndex)
+            }
+
+            if (lineChanged ||
+                current.activeCharStart != localStart ||
+                current.activeCharEnd != localEnd ||
+                !current.hasWordRangeTracking
+            ) {
+                _state.update {
+                    it.copy(
+                        activePageIndex = matchedSlice.pageIndex,
+                        activeLineIndex = matchedSlice.lineIndex,
+                        activeLineText = lineText,
+                        activePhraseText = segment.combinedText,
+                        activeCharStart = localStart,
+                        activeCharEnd = localEnd,
+                        hasWordRangeTracking = true
+                    )
+                }
+            }
+            if (lineChanged) {
+                onLineChangedCallback?.invoke(matchedSlice.pageIndex, matchedSlice.lineIndex)
+            }
+        } else if (current.activeCharStart != matched.startChar ||
             current.activeCharEnd != matched.endChar ||
             !current.hasWordRangeTracking
         ) {
@@ -1032,6 +1193,8 @@ class OfflineTtsEngine(private val context: Context) {
         activeSessionId = sessionCounter.incrementAndGet()
         pendingDeviceStart = null
         lineAdvanceWatchdogJob?.cancel()
+        phraseSyncFallbackJob?.cancel()
+        activeSegments.clear()
         tts?.stop()
         stopNeuralOnly()
         _state.update {
@@ -1063,6 +1226,8 @@ class OfflineTtsEngine(private val context: Context) {
         activeSessionId = sessionCounter.incrementAndGet()
         pendingDeviceStart = null
         lineAdvanceWatchdogJob?.cancel()
+        phraseSyncFallbackJob?.cancel()
+        activeSegments.clear()
         tts?.stop()
         stopNeuralOnly()
         _state.update {
@@ -1109,48 +1274,223 @@ class OfflineTtsEngine(private val context: Context) {
     }
 
     private fun topUpLookaheadQueue() {
-        queueNextLines(flushFirst = false, maxToQueue = 2)
+        queueNextPhrases(flushFirst = false, maxToQueue = 2)
     }
 
-    private fun queueNextLines(flushFirst: Boolean, maxToQueue: Int): Boolean {
+    private fun queueNextPhrases(flushFirst: Boolean, maxToQueue: Int): Boolean {
         val engine = tts ?: return false
-        val provider = currentPagesProvider ?: return false
         var queued = 0
-        var page = lastQueuedPageIndex
-        var line = lastQueuedLineIndex + 1
+        var searchPage = lastQueuedPageIndex
+        var searchLine = lastQueuedLineIndex + 1
 
-        while (queued < maxToQueue && page < totalPagesCount) {
-            val pageLines = provider(page)
-            if (line >= pageLines.size) {
-                page++
-                line = 0
-                continue
-            }
-            val item = pageLines[line]
-            if (!isSpeakableLine(item)) {
-                lastQueuedPageIndex = item.pageIndex
-                lastQueuedLineIndex = item.lineIndex
-                line++
-                continue
-            }
+        while (queued < maxToQueue && searchPage < totalPagesCount) {
+            val nextStart = findNextSpeakablePosition(searchPage, searchLine) ?: break
+            val segment = buildPhraseSegment(nextStart.first, nextStart.second) ?: break
+
             val queueMode = if (flushFirst && queued == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            val uttId = "${activeSessionId}:${item.pageIndex}:${item.lineIndex}"
+            val uttId = "${activeSessionId}:${segment.segmentId}"
+            activeSegments[segment.segmentId] = segment
+
             val params = Bundle().apply {
                 putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uttId)
             }
-            val status = engine.speak(item.speechText, queueMode, params, uttId)
+            val status = engine.speak(segment.combinedText, queueMode, params, uttId)
             if (status != TextToSpeech.SUCCESS) {
+                activeSegments.remove(segment.segmentId)
                 if (queued == 0 && flushFirst) {
                     return false
                 }
                 break
             }
 
-            lastQueuedPageIndex = item.pageIndex
-            lastQueuedLineIndex = item.lineIndex
+            lastQueuedPageIndex = segment.lastPageIndex
+            lastQueuedLineIndex = segment.lastLineIndex
+            searchPage = segment.lastPageIndex
+            searchLine = segment.lastLineIndex + 1
             queued++
-            line++
         }
+        return true
+    }
+
+    /**
+     * Groups wrapped PDF lines into natural, complete phrases so TTS voices only pause at
+     * genuine sentence or paragraph ends rather than taking awkward breaths after every line wrap.
+     */
+    private fun buildPhraseSegment(startPage: Int, startLine: Int): SpeechPhraseSegment? {
+        val provider = currentPagesProvider ?: return null
+        val firstPos = findNextSpeakablePosition(startPage, startLine) ?: return null
+
+        val slices = mutableListOf<PhraseSlice>()
+        val combinedSb = StringBuilder()
+
+        var curPage = firstPos.first
+        var curLineIdx = firstPos.second
+
+        while (curPage < totalPagesCount) {
+            val pageLines = provider(curPage)
+            if (curLineIdx >= pageLines.size) {
+                curPage++
+                curLineIdx = 0
+                continue
+            }
+            val item = pageLines[curLineIdx]
+            if (!isSpeakableLine(item)) {
+                curLineIdx++
+                continue
+            }
+
+            var lineSpeech = item.speechText.trim()
+            if (lineSpeech.isEmpty()) {
+                curLineIdx++
+                continue
+            }
+
+            // Single-line mode if user toggled phrase combining off
+            if (!currentPhraseMode) {
+                val slice = PhraseSlice(
+                    pageIndex = item.pageIndex,
+                    lineIndex = item.lineIndex,
+                    line = item,
+                    phraseStartChar = 0,
+                    phraseEndChar = lineSpeech.length,
+                    strippedHyphen = false
+                )
+                return SpeechPhraseSegment(
+                    segmentId = segmentCounter.incrementAndGet(),
+                    firstPageIndex = item.pageIndex,
+                    firstLineIndex = item.lineIndex,
+                    lastPageIndex = item.pageIndex,
+                    lastLineIndex = item.lineIndex,
+                    combinedText = lineSpeech,
+                    slices = listOf(slice)
+                )
+            }
+
+            // Look ahead to decide how to join this line & whether phrase ends here
+            val nextPos = findNextSpeakablePosition(item.pageIndex, item.lineIndex + 1)
+            val nextLine = nextPos?.let { provider(it.first).getOrNull(it.second) }
+
+            val joinsHyphen = nextLine != null && shouldJoinHyphenatedWrap(lineSpeech, nextLine.speechText)
+            val spokenPortion = if (joinsHyphen) {
+                lineSpeech.dropLast(1)
+            } else {
+                lineSpeech
+            }
+
+            val startChar = combinedSb.length
+            combinedSb.append(spokenPortion)
+            val endChar = combinedSb.length
+
+            slices.add(
+                PhraseSlice(
+                    pageIndex = item.pageIndex,
+                    lineIndex = item.lineIndex,
+                    line = item,
+                    phraseStartChar = startChar,
+                    phraseEndChar = endChar,
+                    strippedHyphen = joinsHyphen
+                )
+            )
+
+            // Stop accumulating if phrase naturally ends on this line
+            if (nextPos == null || nextLine == null) break
+            if (!joinsHyphen && isPhraseBoundaryAfter(item, nextLine, combinedSb.length, slices.size)) {
+                break
+            }
+
+            if (!joinsHyphen) {
+                combinedSb.append(' ')
+            }
+
+            curPage = nextPos.first
+            curLineIdx = nextPos.second
+        }
+
+        if (slices.isEmpty()) return null
+        val first = slices.first()
+        val last = slices.last()
+        return SpeechPhraseSegment(
+            segmentId = segmentCounter.incrementAndGet(),
+            firstPageIndex = first.pageIndex,
+            firstLineIndex = first.lineIndex,
+            lastPageIndex = last.pageIndex,
+            lastLineIndex = last.lineIndex,
+            combinedText = combinedSb.toString(),
+            slices = slices
+        )
+    }
+
+    private fun shouldJoinHyphenatedWrap(currentText: String, nextText: String): Boolean {
+        if (currentText.length < 2) return false
+        if (!currentText.endsWith("-")) return false
+        val beforeHyphen = currentText[currentText.length - 2]
+        val nextFirst = nextText.trimStart().firstOrNull() ?: return false
+        return beforeHyphen.isLetter() && nextFirst.isLowerCase()
+    }
+
+    private fun isPhraseBoundaryAfter(
+        currentLine: PdfLine,
+        nextLine: PdfLine,
+        accumulatedChars: Int,
+        lineCount: Int
+    ): Boolean {
+        val trimmed = currentLine.speechText.trim()
+        if (endsWithSentenceTerminator(trimmed)) return true
+
+        // Hard safety limits so buffering stays fast and responsive
+        if (accumulatedChars >= 320 || lineCount >= 6) return true
+
+        // Break at strong clause punctuation once phrase is reasonably full
+        val lastVisible = trimmed.trimEnd('”', '"', '’', '\'', ')', ']').lastOrNull()
+        if (accumulatedChars >= 135 && (lastVisible == ';' || lastVisible == ':' || lastVisible == ',')) {
+            return true
+        }
+
+        // Cross-page layout check: if page changed, keep flowing only if sentence clearly continues
+        if (nextLine.pageIndex > currentLine.pageIndex) {
+            val nextTrimmed = nextLine.speechText.trimStart()
+            val nextStartsLower = nextTrimmed.firstOrNull()?.isLowerCase() == true
+            val endsWithCommaOrConjunction = lastVisible == ',' || lastVisible == '-'
+            if (!nextStartsLower && !endsWithCommaOrConjunction) {
+                return true
+            }
+            return false
+        }
+
+        // Paragraph / heading / column jump detection via PDF bounding box geometry
+        val lineHeight = (currentLine.bottomFraction - currentLine.topFraction).coerceAtLeast(0.012f)
+        val verticalGap = nextLine.topFraction - currentLine.bottomFraction
+
+        // Column jump (next line is far higher up on the same page)
+        if (verticalGap < -lineHeight * 1.4f) return true
+
+        // Clear paragraph spacing gap
+        if (verticalGap > lineHeight * 1.15f) return true
+
+        // Standalone short heading or section title followed by vertical space
+        if (trimmed.length <= 48 && verticalGap > lineHeight * 0.55f) {
+            val nextStartsLower = nextLine.speechText.trimStart().firstOrNull()?.isLowerCase() == true
+            if (!nextStartsLower) return true
+        }
+
+        return false
+    }
+
+    private fun endsWithSentenceTerminator(text: String): Boolean {
+        val stripped = text.trimEnd('”', '"', '’', '\'', ')', ']', ' ')
+        if (stripped.isEmpty()) return false
+        val lastChar = stripped.last()
+        if (lastChar == '!' || lastChar == '?' || lastChar == '…') return true
+        if (lastChar != '.') return false
+
+        // Guard against decimals (e.g., "3."), ellipses ("..."), and abbreviations ("Dr.", "U.S.")
+        if (stripped.endsWith("..")) return true
+        val lastToken = stripped.substringAfterLast(' ').lowercase(Locale.US)
+        if (COMMON_ABBREVIATIONS.contains(lastToken)) return false
+        // Single-letter initials like "J." or multi-dot initials like "U.S."
+        if (lastToken.length == 2 && lastToken[0].isLetter() && lastToken[1] == '.') return false
+        val beforeDot = stripped.getOrNull(stripped.length - 2)
+        if (beforeDot != null && beforeDot.isDigit() && lastToken.length <= 3) return false
         return true
     }
 
@@ -1172,14 +1512,6 @@ class OfflineTtsEngine(private val context: Context) {
             }
             p++
             l = 0
-        }
-        return null
-    }
-
-    private fun findNextNonEmptyPage(startPage: Int): Int? {
-        val provider = currentPagesProvider ?: return null
-        for (p in startPage until totalPagesCount) {
-            if (provider(p).any { isSpeakableLine(it) }) return p
         }
         return null
     }
@@ -1225,17 +1557,23 @@ class OfflineTtsEngine(private val context: Context) {
 
     private data class ParsedUtterance(
         val sessionId: Long,
-        val pageIndex: Int,
-        val lineIndex: Int
+        val segmentId: Long
     )
 
     private fun parseUtteranceId(id: String?): ParsedUtterance? {
         if (id.isNullOrBlank()) return null
         val parts = id.split(':')
-        if (parts.size != 3) return null
+        if (parts.size != 2) return null
         val s = parts[0].toLongOrNull() ?: return null
-        val p = parts[1].toIntOrNull() ?: return null
-        val l = parts[2].toIntOrNull() ?: return null
-        return ParsedUtterance(s, p, l)
+        val seg = parts[1].toLongOrNull() ?: return null
+        return ParsedUtterance(s, seg)
+    }
+
+    private companion object {
+        val COMMON_ABBREVIATIONS = setOf(
+            "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "vs.", "etc.",
+            "e.g.", "i.e.", "fig.", "eq.", "no.", "vol.", "ch.", "sec.", "p.", "pp.",
+            "st.", "rev.", "gen.", "col.", "lt.", "sgt.", "capt.", "u.s.", "u.k."
+        )
     }
 }

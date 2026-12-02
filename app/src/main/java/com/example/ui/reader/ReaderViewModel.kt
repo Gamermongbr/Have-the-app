@@ -9,6 +9,8 @@ import com.example.data.PdfRepository
 import com.example.data.model.AmbientSoundSpec
 import com.example.data.model.AmbientUiState
 import com.example.data.model.DeviceOfflineVoice
+import com.example.data.model.LinerTone
+import com.example.data.model.LinerVisualStyle
 import com.example.data.model.NeuralDownloadState
 import com.example.data.model.NeuralVoiceModelSpec
 import com.example.data.model.PdfColorMode
@@ -122,7 +124,9 @@ class ReaderViewModel(
                     rawVoiceName = prefs.selectedRawVoiceName,
                     neuralVoiceId = prefs.selectedNeuralVoiceId,
                     rate = prefs.speechRate,
-                    pitch = prefs.speechPitch
+                    pitch = prefs.speechPitch,
+                    phraseModeEnabled = prefs.phraseModeEnabled,
+                    timingSyncMultiplier = prefs.timingSyncMultiplier
                 )
             }
         }
@@ -542,6 +546,42 @@ class ReaderViewModel(
     fun toggleAutoFollowLiner(follow: Boolean) {
         viewModelScope.launch {
             repository.preferencesRepository.setAutoFollowLiner(follow)
+        }
+    }
+
+    fun togglePhraseMode(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesRepository.setPhraseModeEnabled(enabled)
+        }
+    }
+
+    fun setLinerStyle(style: LinerVisualStyle) {
+        viewModelScope.launch {
+            repository.preferencesRepository.setLinerStyle(style)
+        }
+    }
+
+    fun setLinerTone(tone: LinerTone) {
+        viewModelScope.launch {
+            repository.preferencesRepository.setLinerTone(tone)
+        }
+    }
+
+    fun updateLinerStrength(strength: Float) {
+        viewModelScope.launch {
+            repository.preferencesRepository.setLinerStrength(strength)
+        }
+    }
+
+    fun toggleShowWordSpeed(show: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesRepository.setShowWordSpeed(show)
+        }
+    }
+
+    fun updateTimingSyncMultiplier(multiplier: Float) {
+        viewModelScope.launch {
+            repository.preferencesRepository.setTimingSyncMultiplier(multiplier)
         }
     }
 

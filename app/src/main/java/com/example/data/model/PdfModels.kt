@@ -148,6 +148,19 @@ data class AmbientUiState(
     val errorMessage: String? = null
 )
 
+enum class LinerVisualStyle {
+    LINE_WITH_DOT,
+    WORD_HIGHLIGHT
+}
+
+enum class LinerTone {
+    AUTO_THEME,
+    AMBER_GOLD,
+    COBALT_BLUE,
+    EMERALD_TEAL,
+    MONOCHROME
+}
+
 data class ReaderPreferences(
     val layoutMode: PdfLayoutMode = PdfLayoutMode.SCROLL,
     val colorMode: PdfColorMode = PdfColorMode.ORIGINAL,
@@ -161,6 +174,12 @@ data class ReaderPreferences(
     val speechPitch: Float = 1.0f,
     val showLiveCaption: Boolean = true,
     val autoFollowLiner: Boolean = true,
+    val phraseModeEnabled: Boolean = true,
+    val linerStyle: LinerVisualStyle = LinerVisualStyle.LINE_WITH_DOT,
+    val linerTone: LinerTone = LinerTone.AUTO_THEME,
+    val linerStrength: Float = 0.72f,
+    val showWordSpeed: Boolean = false,
+    val timingSyncMultiplier: Float = 1.0f,
     val selectedAmbientTrackId: String = "",
     val ambientVolume: Float = 0.35f,
     val allowedTreeUris: Set<String> = emptySet()

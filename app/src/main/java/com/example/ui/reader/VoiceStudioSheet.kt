@@ -1,7 +1,9 @@
 package com.example.ui.reader
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,11 +23,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.CloudDownload
@@ -58,6 +60,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -66,12 +73,15 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.model.DeviceOfflineVoice
 import com.example.data.model.DeviceTtsEngineInfo
+import com.example.data.model.LinerTone
+import com.example.data.model.LinerVisualStyle
 import com.example.data.model.NeuralDownloadState
 import com.example.data.model.NeuralVoiceModelSpec
 import com.example.data.model.ReaderPreferences
 import com.example.data.model.TtsBackendMode
 import com.example.data.model.VoiceAccentFilter
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,6 +110,12 @@ fun VoiceStudioSheet(
     onPitchChange: (Float) -> Unit,
     onToggleLiveCaption: (Boolean) -> Unit,
     onToggleAutoFollow: (Boolean) -> Unit,
+    onTogglePhraseMode: (Boolean) -> Unit,
+    onSelectLinerStyle: (LinerVisualStyle) -> Unit,
+    onSelectLinerTone: (LinerTone) -> Unit,
+    onLinerStrengthChange: (Float) -> Unit,
+    onToggleShowWordSpeed: (Boolean) -> Unit,
+    onTimingSyncChange: (Float) -> Unit,
     onOpenSystemTtsSettings: () -> Unit,
     onInstallMoreVoices: () -> Unit,
     onDismiss: () -> Unit
@@ -460,7 +476,7 @@ fun VoiceStudioSheet(
 
             item {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -503,6 +519,147 @@ fun VoiceStudioSheet(
                         )
                     }
 
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+
+                    Text(
+                        text = "LINE EDITOR & PHRASE SYNC",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    LineEditorPreviewCard(
+                        style = preferences.linerStyle,
+                        tone = preferences.linerTone,
+                        strength = preferences.linerStrength,
+                        showWordSpeed = preferences.showWordSpeed
+                    )
+
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("liner_style_selector")
+                    ) {
+                        SegmentedButton(
+                            selected = preferences.linerStyle == LinerVisualStyle.LINE_WITH_DOT,
+                            onClick = { onSelectLinerStyle(LinerVisualStyle.LINE_WITH_DOT) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                        ) {
+                            Text("Line + Circle")
+                        }
+                        SegmentedButton(
+                            selected = preferences.linerStyle == LinerVisualStyle.WORD_HIGHLIGHT,
+                            onClick = { onSelectLinerStyle(LinerVisualStyle.WORD_HIGHLIGHT) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                        ) {
+                            Text("Word Pill")
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Line Tone",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        val autoSwatch = MaterialTheme.colorScheme.primary
+                        val tones = listOf(
+                            Triple(LinerTone.AUTO_THEME, "Auto", autoSwatch),
+                            Triple(LinerTone.AMBER_GOLD, "Amber", Color(0xFFD99018)),
+                            Triple(LinerTone.COBALT_BLUE, "Cobalt", Color(0xFF3366CC)),
+                            Triple(LinerTone.EMERALD_TEAL, "Teal", Color(0xFF0E9F83)),
+                            Triple(LinerTone.MONOCHROME, "Ink", Color(0xFF6B7280))
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(tones) { (tone, label, swatchColor) ->
+                                val selected = preferences.linerTone == tone
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onSelectLinerTone(tone) }
+                                        .minimumInteractiveComponentSize(),
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (selected) {
+                                        swatchColor.copy(alpha = 0.16f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainer
+                                    },
+                                    border = BorderStroke(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) swatchColor else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(swatchColor)
+                                                .border(0.8.dp, Color.White.copy(alpha = 0.5f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (selected) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Check,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(8.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (selected) swatchColor else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Lining Strength",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "${(preferences.linerStrength * 100f).roundToInt()}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Slider(
+                        value = preferences.linerStrength,
+                        onValueChange = onLinerStrengthChange,
+                        valueRange = 0.30f..1.00f
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "External TTS Pace Match",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.2fx", preferences.timingSyncMultiplier),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Slider(
+                        value = preferences.timingSyncMultiplier,
+                        onValueChange = onTimingSyncChange,
+                        valueRange = 0.70f..1.40f
+                    )
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -512,11 +669,35 @@ fun VoiceStudioSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Live Word Caption Bar",
+                                text = "Phrase-Combined Narration",
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = "Show active words above the player dock",
+                                text = "Pause only at natural phrase ends instead of every line wrap",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = preferences.phraseModeEnabled,
+                            onCheckedChange = onTogglePhraseMode
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Live Phrase Caption Bar",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "Turn off to cut out the caption bar above the player",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -530,13 +711,37 @@ fun VoiceStudioSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Word-by-Word Speed Marker",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "Off for calm reading without letter/word speed jumping",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = preferences.showWordSpeed,
+                            onCheckedChange = onToggleShowWordSpeed
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
                             .padding(top = 2.dp, bottom = 14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Auto-Follow Word Marker",
+                                text = "Auto-Follow Active Line",
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
@@ -548,6 +753,102 @@ fun VoiceStudioSheet(
                         Switch(
                             checked = preferences.autoFollowLiner,
                             onCheckedChange = onToggleAutoFollow
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LineEditorPreviewCard(
+    style: LinerVisualStyle,
+    tone: LinerTone,
+    strength: Float,
+    showWordSpeed: Boolean
+) {
+    val resolvedColor = when (tone) {
+        LinerTone.AUTO_THEME -> MaterialTheme.colorScheme.primary
+        LinerTone.AMBER_GOLD -> Color(0xFFE08E0B)
+        LinerTone.COBALT_BLUE -> Color(0xFF3366CC)
+        LinerTone.EMERALD_TEAL -> Color(0xFF0E9F83)
+        LinerTone.MONOCHROME -> MaterialTheme.colorScheme.onSurface
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Smooth phrase narration without choppy pauses.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(14.dp)
+                ) {
+                    val y = size.height * 0.5f
+                    val startX = 8.dp.toPx()
+                    val endX = size.width - 4.dp.toPx()
+                    if (style == LinerVisualStyle.LINE_WITH_DOT) {
+                        val dotX = if (showWordSpeed) size.width * 0.42f else startX
+                        val strokeW = (1.6f + 2.2f * strength).dp.toPx()
+                        val radius = (3.6f + 2.2f * strength).dp.toPx()
+                        drawLine(
+                            color = resolvedColor.copy(alpha = 0.30f + 0.55f * strength),
+                            start = Offset(startX, y),
+                            end = Offset(endX, y),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                        if (showWordSpeed) {
+                            drawLine(
+                                color = resolvedColor,
+                                start = Offset(startX, y),
+                                end = Offset(dotX, y),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Round
+                            )
+                        }
+                        drawCircle(
+                            color = resolvedColor.copy(alpha = 0.20f * strength),
+                            radius = radius * 1.65f,
+                            center = Offset(dotX, y)
+                        )
+                        drawCircle(
+                            color = resolvedColor,
+                            radius = radius,
+                            center = Offset(dotX, y)
+                        )
+                        drawCircle(
+                            color = Color.White,
+                            radius = radius * 0.38f,
+                            center = Offset(dotX, y)
+                        )
+                    } else {
+                        val pillW = if (showWordSpeed) size.width * 0.24f else size.width * 0.92f
+                        drawRoundRect(
+                            color = resolvedColor.copy(alpha = 0.14f + 0.22f * strength),
+                            topLeft = Offset(startX, y - 5.dp.toPx()),
+                            size = Size(pillW, 10.dp.toPx()),
+                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                        )
+                        drawLine(
+                            color = resolvedColor.copy(alpha = 0.70f + 0.30f * strength),
+                            start = Offset(startX, y + 6.dp.toPx()),
+                            end = Offset(startX + pillW, y + 6.dp.toPx()),
+                            strokeWidth = (1.6f + 2.0f * strength).dp.toPx(),
+                            cap = StrokeCap.Round
                         )
                     }
                 }

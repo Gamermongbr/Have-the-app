@@ -117,18 +117,18 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.model.LinerTone
+import com.example.data.model.LinerVisualStyle
 import com.example.data.model.PdfColorMode
 import com.example.data.model.PdfLayoutMode
 import com.example.data.model.PdfLine
 import com.example.data.model.TtsBackendMode
 import com.example.tts.NeuralVoiceCatalog
 import com.example.tts.TtsPlaybackState
+import com.example.ui.theme.EditorialCobalt
 import com.example.ui.theme.LinerAmberDark
 import com.example.ui.theme.LinerAmberLight
-import com.example.ui.theme.LinerHighlightDark
-import com.example.ui.theme.LinerHighlightLight
-import com.example.ui.theme.LinerWordDark
-import com.example.ui.theme.LinerWordLight
+import com.example.ui.theme.LuminousIndigo
 import com.example.ui.theme.ObsidianBackground
 import com.example.ui.theme.PaperSurface
 import com.example.ui.theme.PitchBlackBackground
@@ -385,6 +385,11 @@ fun ReaderScreen(
                                     },
                                     isPlaying = isPlaying,
                                     speechRate = state.preferences.speechRate,
+                                    timingSyncMultiplier = state.preferences.timingSyncMultiplier,
+                                    linerStyle = state.preferences.linerStyle,
+                                    linerTone = state.preferences.linerTone,
+                                    linerStrength = state.preferences.linerStrength,
+                                    showWordSpeed = state.preferences.showWordSpeed,
                                     charStart = if (activePageForLiner == pageIndex) state.ttsState.activeCharStart else 0,
                                     charEnd = if (activePageForLiner == pageIndex) state.ttsState.activeCharEnd else 0,
                                     hasWordRangeTracking = if (activePageForLiner == pageIndex) state.ttsState.hasWordRangeTracking else false,
@@ -441,6 +446,11 @@ fun ReaderScreen(
                                     },
                                     isPlaying = isPlaying,
                                     speechRate = state.preferences.speechRate,
+                                    timingSyncMultiplier = state.preferences.timingSyncMultiplier,
+                                    linerStyle = state.preferences.linerStyle,
+                                    linerTone = state.preferences.linerTone,
+                                    linerStrength = state.preferences.linerStrength,
+                                    showWordSpeed = state.preferences.showWordSpeed,
                                     charStart = if (activePageForLiner == pageIndex) state.ttsState.activeCharStart else 0,
                                     charEnd = if (activePageForLiner == pageIndex) state.ttsState.activeCharEnd else 0,
                                     hasWordRangeTracking = if (activePageForLiner == pageIndex) state.ttsState.hasWordRangeTracking else false,
@@ -489,12 +499,17 @@ fun ReaderScreen(
                         ttsPlaybackState = state.ttsState.playbackState,
                         activeLineKey = "${state.ttsState.activePageIndex}:${state.ttsState.activeLineIndex}:${state.ttsState.activeLineText}",
                         activeLineText = state.ttsState.activeLineText,
+                        activePhraseText = state.ttsState.activePhraseText,
                         charStart = state.ttsState.activeCharStart,
                         charEnd = state.ttsState.activeCharEnd,
                         hasWordRangeTracking = state.ttsState.hasWordRangeTracking,
                         showLiveCaption = state.preferences.showLiveCaption,
+                        showWordSpeed = state.preferences.showWordSpeed,
+                        linerTone = state.preferences.linerTone,
+                        isDarkInk = isDarkInk,
                         voiceLabel = activeVoiceLabel,
                         speechRate = state.preferences.speechRate,
+                        timingSyncMultiplier = state.preferences.timingSyncMultiplier,
                         isAmbientActive = state.ambientState.isPlaying || state.ambientState.isLoading,
                         ttsError = state.ttsState.errorMessage,
                         onDismissTtsError = viewModel::clearTtsError,
@@ -547,6 +562,12 @@ fun ReaderScreen(
                         onPitchChange = viewModel::updateSpeechPitch,
                         onToggleLiveCaption = viewModel::toggleLiveCaption,
                         onToggleAutoFollow = viewModel::toggleAutoFollowLiner,
+                        onTogglePhraseMode = viewModel::togglePhraseMode,
+                        onSelectLinerStyle = viewModel::setLinerStyle,
+                        onSelectLinerTone = viewModel::setLinerTone,
+                        onLinerStrengthChange = viewModel::updateLinerStrength,
+                        onToggleShowWordSpeed = viewModel::toggleShowWordSpeed,
+                        onTimingSyncChange = viewModel::updateTimingSyncMultiplier,
                         onOpenSystemTtsSettings = {
                             runCatching {
                                 context.startActivity(viewModel.getSystemTtsSettingsIntent())
@@ -598,6 +619,16 @@ fun ReaderScreen(
     }
 }
 
+private fun resolveLinerColor(tone: LinerTone, isDarkInk: Boolean): Color {
+    return when (tone) {
+        LinerTone.AUTO_THEME -> if (isDarkInk) LuminousIndigo else EditorialCobalt
+        LinerTone.AMBER_GOLD -> if (isDarkInk) LinerAmberDark else LinerAmberLight
+        LinerTone.COBALT_BLUE -> Color(0xFF3366CC)
+        LinerTone.EMERALD_TEAL -> Color(0xFF0E9F83)
+        LinerTone.MONOCHROME -> if (isDarkInk) Color(0xFFE2E6EE) else Color(0xFF20252E)
+    }
+}
+
 @Composable
 private fun PdfPageCard(
     pageIndex: Int,
@@ -611,6 +642,11 @@ private fun PdfPageCard(
     activeLine: PdfLine?,
     isPlaying: Boolean,
     speechRate: Float,
+    timingSyncMultiplier: Float,
+    linerStyle: LinerVisualStyle,
+    linerTone: LinerTone,
+    linerStrength: Float,
+    showWordSpeed: Boolean,
     charStart: Int,
     charEnd: Int,
     hasWordRangeTracking: Boolean,
@@ -620,25 +656,27 @@ private fun PdfPageCard(
 ) {
     val safeAspect = aspectRatio.coerceIn(0.45f, 1.8f)
 
-    val wordSpans = remember(activeLine) {
-        if (activeLine == null) emptyList() else buildWordSpans(activeLine)
+    val wordSpans = remember(activeLine, showWordSpeed) {
+        if (activeLine == null || !showWordSpeed) emptyList() else buildWordSpans(activeLine)
     }
 
-    var fallbackWordIdx by remember(activeLine?.pageIndex, activeLine?.lineIndex) {
+    var fallbackWordIdx by remember(activeLine?.pageIndex, activeLine?.lineIndex, showWordSpeed) {
         mutableIntStateOf(0)
     }
 
     LaunchedEffect(
         activeLine?.pageIndex,
         activeLine?.lineIndex,
+        showWordSpeed,
         hasWordRangeTracking,
         if (hasWordRangeTracking) charStart else -1,
         if (hasWordRangeTracking) charEnd else -1,
         isPlaying,
         speechRate,
+        timingSyncMultiplier,
         wordSpans
     ) {
-        if (activeLine == null || wordSpans.isEmpty()) {
+        if (!showWordSpeed || activeLine == null || wordSpans.isEmpty()) {
             fallbackWordIdx = 0
             return@LaunchedEffect
         }
@@ -656,18 +694,26 @@ private fun PdfPageCard(
             return@LaunchedEffect
         }
 
-        // Fallback word-by-word stepper when the TTS engine omits onRangeStart callbacks
+        // Only run word-level fallback stepping if user opted into Word Speed Marker
         fallbackWordIdx = 0
+        val effectiveRate = (speechRate * timingSyncMultiplier).coerceIn(0.40f, 2.50f)
         for (idx in 1 until wordSpans.size) {
             val wordLen = (wordSpans[idx - 1].endChar - wordSpans[idx - 1].startChar).coerceAtLeast(2)
-            val wordMs = ((wordLen * 56f + 85f) / speechRate.coerceIn(0.50f, 2.00f)).toLong().coerceIn(110L, 620L)
+            val wordMs = ((wordLen * 56f + 85f) / effectiveRate).toLong().coerceIn(95L, 700L)
             delay(wordMs)
             fallbackWordIdx = idx
         }
     }
 
-    val activeWord = remember(wordSpans, charStart, charEnd, hasWordRangeTracking, fallbackWordIdx) {
-        if (wordSpans.isEmpty()) {
+    val activeWord = remember(
+        showWordSpeed,
+        wordSpans,
+        charStart,
+        charEnd,
+        hasWordRangeTracking,
+        fallbackWordIdx
+    ) {
+        if (!showWordSpeed || wordSpans.isEmpty()) {
             null
         } else if (hasWordRangeTracking && charEnd > charStart) {
             wordSpans.firstOrNull { span ->
@@ -678,7 +724,35 @@ private fun PdfPageCard(
         }
     }
 
-    // Lag-free Draw-phase word & line Animatables
+    // Smooth Draw-phase active line Animatables
+    val lineLeftAnim = remember { Animatable(0f) }
+    val lineRightAnim = remember { Animatable(0f) }
+    val lineTopAnim = remember { Animatable(0f) }
+    val lineBottomAnim = remember { Animatable(0f) }
+    var hadPreviousLine by remember(pageIndex) { mutableStateOf(false) }
+
+    LaunchedEffect(activeLine?.pageIndex, activeLine?.lineIndex) {
+        val line = activeLine
+        if (line == null) {
+            hadPreviousLine = false
+            return@LaunchedEffect
+        }
+        if (!hadPreviousLine) {
+            hadPreviousLine = true
+            lineLeftAnim.snapTo(line.leftFraction)
+            lineRightAnim.snapTo(line.rightFraction)
+            lineTopAnim.snapTo(line.topFraction)
+            lineBottomAnim.snapTo(line.bottomFraction)
+        } else {
+            val lineGlide = tween<Float>(durationMillis = 125, easing = FastOutSlowInEasing)
+            launch { lineLeftAnim.animateTo(line.leftFraction, lineGlide) }
+            launch { lineRightAnim.animateTo(line.rightFraction, lineGlide) }
+            launch { lineTopAnim.animateTo(line.topFraction, lineGlide) }
+            launch { lineBottomAnim.animateTo(line.bottomFraction, lineGlide) }
+        }
+    }
+
+    // Optional Draw-phase word Animatables (active only when showWordSpeed is enabled)
     val wordLeftAnim = remember { Animatable(0f) }
     val wordRightAnim = remember { Animatable(0f) }
     val wordTopAnim = remember { Animatable(0f) }
@@ -686,6 +760,7 @@ private fun PdfPageCard(
     var hadPreviousWord by remember(pageIndex) { mutableStateOf(false) }
 
     LaunchedEffect(
+        showWordSpeed,
         activeLine?.pageIndex,
         activeLine?.lineIndex,
         activeWord?.startChar,
@@ -693,7 +768,7 @@ private fun PdfPageCard(
     ) {
         val line = activeLine
         val word = activeWord
-        if (line == null || word == null) {
+        if (!showWordSpeed || line == null || word == null) {
             hadPreviousWord = false
             return@LaunchedEffect
         }
@@ -712,8 +787,8 @@ private fun PdfPageCard(
         }
     }
 
-    val linerBeamColor = if (isDarkInk) LinerAmberDark else LinerAmberLight
-    val wordPillColor = if (isDarkInk) LinerWordDark else LinerWordLight
+    val linerColor = resolveLinerColor(linerTone, isDarkInk)
+    val strength = linerStrength.coerceIn(0.30f, 1.00f)
 
     Surface(
         modifier = Modifier
@@ -789,36 +864,135 @@ private fun PdfPageCard(
                 }
             }
 
-            // Clean Word-by-Word Highlight with smooth Draw-phase glide
-            if (activeLine != null && activeWord != null) {
+            if (activeLine != null) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
                     val h = size.height
-                    val hPad = 2.dp.toPx()
-                    val vPad = 1.dp.toPx()
+                    val hPad = 3.dp.toPx()
+                    val vPad = 1.5.dp.toPx()
 
-                    val wordLeftX = (wordLeftAnim.value * w - hPad).coerceIn(0f, w)
-                    val minRightX = (wordLeftX + 6.dp.toPx()).coerceAtMost(w)
-                    val wordRightX = (wordRightAnim.value * w + hPad).coerceIn(minRightX, w)
-                    val wordTopY = (wordTopAnim.value * h - vPad).coerceIn(0f, h)
-                    val minBottomY = (wordTopY + 6.dp.toPx()).coerceAtMost(h)
-                    val wordBottomY = (wordBottomAnim.value * h + vPad).coerceIn(minBottomY, h)
+                    val lineLeftX = (lineLeftAnim.value * w - hPad).coerceIn(0f, w)
+                    val minLineRightX = (lineLeftX + 12.dp.toPx()).coerceAtMost(w)
+                    val lineRightX = (lineRightAnim.value * w + hPad).coerceIn(minLineRightX, w)
+                    val lineTopY = (lineTopAnim.value * h - vPad).coerceIn(0f, h)
+                    val minLineBottomY = (lineTopY + 6.dp.toPx()).coerceAtMost(h)
+                    val lineBottomY = (lineBottomAnim.value * h + vPad).coerceIn(minLineBottomY, h)
 
-                    drawRoundRect(
-                        color = wordPillColor.copy(alpha = if (isDarkInk) 0.28f else 0.30f),
-                        topLeft = Offset(wordLeftX, wordTopY),
-                        size = Size(wordRightX - wordLeftX, wordBottomY - wordTopY),
-                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                    )
+                    if (linerStyle == LinerVisualStyle.LINE_WITH_DOT) {
+                        // Subtle wash behind active line for clean focus without visual clutter
+                        drawRoundRect(
+                            color = linerColor.copy(
+                                alpha = if (isDarkInk) 0.06f + 0.10f * strength else 0.05f + 0.08f * strength
+                            ),
+                            topLeft = Offset(lineLeftX, lineTopY),
+                            size = Size(lineRightX - lineLeftX, lineBottomY - lineTopY),
+                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                        )
 
-                    val underlineY = (wordBottomY + 1.dp.toPx()).coerceAtMost(h - 2.dp.toPx())
-                    drawLine(
-                        color = linerBeamColor,
-                        start = Offset(wordLeftX, underlineY),
-                        end = Offset(wordRightX, underlineY),
-                        strokeWidth = 2.4.dp.toPx(),
-                        cap = StrokeCap.Round
-                    )
+                        val underlineY = (lineBottomY + 2.dp.toPx()).coerceAtMost(h - 3.dp.toPx())
+                        val strokeW = (1.5f + 2.2f * strength).dp.toPx()
+                        val dotRadius = (3.4f + 2.2f * strength).dp.toPx()
+
+                        if (showWordSpeed && activeWord != null) {
+                            val dotX = ((wordLeftAnim.value + wordRightAnim.value) * 0.5f * w)
+                                .coerceIn(lineLeftX, lineRightX)
+                            drawLine(
+                                color = linerColor.copy(alpha = 0.28f + 0.32f * strength),
+                                start = Offset(lineLeftX, underlineY),
+                                end = Offset(lineRightX, underlineY),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Round
+                            )
+                            drawLine(
+                                color = linerColor.copy(alpha = 0.65f + 0.35f * strength),
+                                start = Offset(lineLeftX, underlineY),
+                                end = Offset(dotX, underlineY),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Round
+                            )
+                            drawCircle(
+                                color = linerColor.copy(alpha = 0.20f * strength),
+                                radius = dotRadius * 1.65f,
+                                center = Offset(dotX, underlineY)
+                            )
+                            drawCircle(
+                                color = linerColor,
+                                radius = dotRadius,
+                                center = Offset(dotX, underlineY)
+                            )
+                            drawCircle(
+                                color = if (isDarkInk) Color(0xFF101216) else Color.White,
+                                radius = dotRadius * 0.38f,
+                                center = Offset(dotX, underlineY)
+                            )
+                        } else {
+                            // Calm straight line with steady leading circle node (no letter-speed jumping)
+                            val dotX = lineLeftX
+                            drawLine(
+                                color = linerColor.copy(alpha = 0.42f + 0.54f * strength),
+                                start = Offset(lineLeftX, underlineY),
+                                end = Offset(lineRightX, underlineY),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Round
+                            )
+                            drawCircle(
+                                color = linerColor.copy(alpha = 0.20f * strength),
+                                radius = dotRadius * 1.65f,
+                                center = Offset(dotX, underlineY)
+                            )
+                            drawCircle(
+                                color = linerColor,
+                                radius = dotRadius,
+                                center = Offset(dotX, underlineY)
+                            )
+                            drawCircle(
+                                color = if (isDarkInk) Color(0xFF101216) else Color.White,
+                                radius = dotRadius * 0.38f,
+                                center = Offset(dotX, underlineY)
+                            )
+                        }
+                    } else {
+                        // WORD_HIGHLIGHT style (respects showWordSpeed toggle)
+                        val strokeW = (1.6f + 2.0f * strength).dp.toPx()
+                        if (showWordSpeed && activeWord != null) {
+                            val wordLeftX = (wordLeftAnim.value * w - hPad).coerceIn(0f, w)
+                            val minRightX = (wordLeftX + 6.dp.toPx()).coerceAtMost(w)
+                            val wordRightX = (wordRightAnim.value * w + hPad).coerceIn(minRightX, w)
+                            val wordTopY = (wordTopAnim.value * h - vPad).coerceIn(0f, h)
+                            val minBottomY = (wordTopY + 6.dp.toPx()).coerceAtMost(h)
+                            val wordBottomY = (wordBottomAnim.value * h + vPad).coerceIn(minBottomY, h)
+
+                            drawRoundRect(
+                                color = linerColor.copy(alpha = 0.14f + 0.22f * strength),
+                                topLeft = Offset(wordLeftX, wordTopY),
+                                size = Size(wordRightX - wordLeftX, wordBottomY - wordTopY),
+                                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                            )
+                            val underlineY = (wordBottomY + 1.dp.toPx()).coerceAtMost(h - 2.dp.toPx())
+                            drawLine(
+                                color = linerColor.copy(alpha = 0.65f + 0.35f * strength),
+                                start = Offset(wordLeftX, underlineY),
+                                end = Offset(wordRightX, underlineY),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Round
+                            )
+                        } else {
+                            drawRoundRect(
+                                color = linerColor.copy(alpha = 0.12f + 0.18f * strength),
+                                topLeft = Offset(lineLeftX, lineTopY),
+                                size = Size(lineRightX - lineLeftX, lineBottomY - lineTopY),
+                                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                            )
+                            val underlineY = (lineBottomY + 1.dp.toPx()).coerceAtMost(h - 2.dp.toPx())
+                            drawLine(
+                                color = linerColor.copy(alpha = 0.60f + 0.38f * strength),
+                                start = Offset(lineLeftX, underlineY),
+                                end = Offset(lineRightX, underlineY),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Round
+                            )
+                        }
+                    }
                 }
             }
 
@@ -992,12 +1166,17 @@ private fun ReaderBottomPlayerDock(
     ttsPlaybackState: TtsPlaybackState,
     activeLineKey: String,
     activeLineText: String,
+    activePhraseText: String,
     charStart: Int,
     charEnd: Int,
     hasWordRangeTracking: Boolean,
     showLiveCaption: Boolean,
+    showWordSpeed: Boolean,
+    linerTone: LinerTone,
+    isDarkInk: Boolean,
     voiceLabel: String,
     speechRate: Float,
+    timingSyncMultiplier: Float,
     isAmbientActive: Boolean,
     ttsError: String?,
     onDismissTtsError: () -> Unit,
@@ -1014,33 +1193,55 @@ private fun ReaderBottomPlayerDock(
     val isPlaying = ttsPlaybackState == TtsPlaybackState.PLAYING
     var showSpeedPopup by remember { mutableStateOf(false) }
 
-    val captionWordBounds = remember(activeLineText) {
-        val bounds = mutableListOf<Pair<Int, Int>>()
-        var i = 0
-        while (i < activeLineText.length) {
-            while (i < activeLineText.length && activeLineText[i].isWhitespace()) i++
-            if (i >= activeLineText.length) break
-            val s = i
-            while (i < activeLineText.length && !activeLineText[i].isWhitespace()) i++
-            bounds.add(s to i)
-        }
-        bounds
+    val displayCaption = if (showWordSpeed) {
+        activeLineText.ifBlank { activePhraseText }
+    } else {
+        activePhraseText.ifBlank { activeLineText }
     }
 
-    var captionFallbackIdx by remember(activeLineKey) { mutableIntStateOf(0) }
-    LaunchedEffect(activeLineKey, activeLineText, isPlaying, hasWordRangeTracking, speechRate, captionWordBounds) {
-        if (!isPlaying || hasWordRangeTracking || captionWordBounds.isEmpty()) {
+    val captionWordBounds = remember(displayCaption, showWordSpeed) {
+        if (!showWordSpeed) {
+            emptyList()
+        } else {
+            val bounds = mutableListOf<Pair<Int, Int>>()
+            var i = 0
+            while (i < displayCaption.length) {
+                while (i < displayCaption.length && displayCaption[i].isWhitespace()) i++
+                if (i >= displayCaption.length) break
+                val s = i
+                while (i < displayCaption.length && !displayCaption[i].isWhitespace()) i++
+                bounds.add(s to i)
+            }
+            bounds
+        }
+    }
+
+    var captionFallbackIdx by remember(activeLineKey, showWordSpeed) { mutableIntStateOf(0) }
+    LaunchedEffect(
+        activeLineKey,
+        displayCaption,
+        showWordSpeed,
+        isPlaying,
+        hasWordRangeTracking,
+        speechRate,
+        timingSyncMultiplier,
+        captionWordBounds
+    ) {
+        if (!showWordSpeed || !isPlaying || hasWordRangeTracking || captionWordBounds.isEmpty()) {
             captionFallbackIdx = 0
             return@LaunchedEffect
         }
         captionFallbackIdx = 0
+        val effectiveRate = (speechRate * timingSyncMultiplier).coerceIn(0.40f, 2.50f)
         for (idx in 1 until captionWordBounds.size) {
             val wordLen = (captionWordBounds[idx - 1].second - captionWordBounds[idx - 1].first).coerceAtLeast(2)
-            val wordMs = ((wordLen * 56f + 85f) / speechRate.coerceIn(0.50f, 2.00f)).toLong().coerceIn(110L, 620L)
+            val wordMs = ((wordLen * 56f + 85f) / effectiveRate).toLong().coerceIn(95L, 700L)
             delay(wordMs)
             captionFallbackIdx = idx
         }
     }
+
+    val captionAccent = resolveLinerColor(linerTone, isDarkInk)
 
     Column(
         modifier = Modifier
@@ -1098,7 +1299,7 @@ private fun ReaderBottomPlayerDock(
             }
         }
 
-        AnimatedVisibility(visible = showLiveCaption && activeLineText.isNotBlank()) {
+        AnimatedVisibility(visible = showLiveCaption && displayCaption.isNotBlank()) {
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1117,9 +1318,11 @@ private fun ReaderBottomPlayerDock(
                         imageVector = Icons.Filled.GraphicEq,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.secondary
+                        tint = captionAccent
                     )
-                    val (effectiveStart, effectiveEnd) = if (hasWordRangeTracking && charEnd > charStart) {
+                    val (effectiveStart, effectiveEnd) = if (!showWordSpeed) {
+                        0 to 0
+                    } else if (hasWordRangeTracking && charEnd > charStart) {
                         charStart to charEnd
                     } else if (isPlaying && captionWordBounds.isNotEmpty()) {
                         captionWordBounds[captionFallbackIdx.coerceIn(0, captionWordBounds.lastIndex)]
@@ -1127,21 +1330,21 @@ private fun ReaderBottomPlayerDock(
                         0 to 0
                     }
                     val captionAnnotated = buildAnnotatedString {
-                        val safeStart = effectiveStart.coerceIn(0, activeLineText.length)
-                        val safeEnd = effectiveEnd.coerceIn(safeStart, activeLineText.length)
-                        if (isPlaying && safeEnd > safeStart) {
-                            append(activeLineText.substring(0, safeStart))
+                        val safeStart = effectiveStart.coerceIn(0, displayCaption.length)
+                        val safeEnd = effectiveEnd.coerceIn(safeStart, displayCaption.length)
+                        if (showWordSpeed && isPlaying && safeEnd > safeStart) {
+                            append(displayCaption.substring(0, safeStart))
                             withStyle(
                                 SpanStyle(
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = captionAccent,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             ) {
-                                append(activeLineText.substring(safeStart, safeEnd))
+                                append(displayCaption.substring(safeStart, safeEnd))
                             }
-                            append(activeLineText.substring(safeEnd))
+                            append(displayCaption.substring(safeEnd))
                         } else {
-                            append(activeLineText)
+                            append(displayCaption)
                         }
                     }
                     Text(

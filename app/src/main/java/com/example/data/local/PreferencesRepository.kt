@@ -10,6 +10,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AppThemeMode
+import com.example.data.model.LinerTone
+import com.example.data.model.LinerVisualStyle
 import com.example.data.model.PdfColorMode
 import com.example.data.model.PdfLayoutMode
 import com.example.data.model.ReaderPreferences
@@ -35,6 +37,12 @@ class PreferencesRepository(private val context: Context) {
         val SPEECH_PITCH = floatPreferencesKey("speech_pitch")
         val SHOW_LIVE_CAPTION = booleanPreferencesKey("show_live_caption")
         val AUTO_FOLLOW_LINER = booleanPreferencesKey("auto_follow_liner")
+        val PHRASE_MODE_ENABLED = booleanPreferencesKey("phrase_mode_enabled")
+        val LINER_STYLE = stringPreferencesKey("liner_style")
+        val LINER_TONE = stringPreferencesKey("liner_tone")
+        val LINER_STRENGTH = floatPreferencesKey("liner_strength")
+        val SHOW_WORD_SPEED = booleanPreferencesKey("show_word_speed")
+        val TIMING_SYNC_MULTIPLIER = floatPreferencesKey("timing_sync_multiplier")
         val SELECTED_AMBIENT_TRACK = stringPreferencesKey("selected_ambient_track")
         val AMBIENT_VOLUME = floatPreferencesKey("ambient_volume")
         val ALLOWED_TREE_URIS = stringSetPreferencesKey("allowed_tree_uris")
@@ -65,6 +73,16 @@ class PreferencesRepository(private val context: Context) {
             speechPitch = (prefs[Keys.SPEECH_PITCH] ?: 1.0f).coerceIn(0.85f, 1.15f),
             showLiveCaption = prefs[Keys.SHOW_LIVE_CAPTION] ?: true,
             autoFollowLiner = prefs[Keys.AUTO_FOLLOW_LINER] ?: true,
+            phraseModeEnabled = prefs[Keys.PHRASE_MODE_ENABLED] ?: true,
+            linerStyle = prefs[Keys.LINER_STYLE]?.let {
+                runCatching { LinerVisualStyle.valueOf(it) }.getOrNull()
+            } ?: LinerVisualStyle.LINE_WITH_DOT,
+            linerTone = prefs[Keys.LINER_TONE]?.let {
+                runCatching { LinerTone.valueOf(it) }.getOrNull()
+            } ?: LinerTone.AUTO_THEME,
+            linerStrength = (prefs[Keys.LINER_STRENGTH] ?: 0.72f).coerceIn(0.30f, 1.00f),
+            showWordSpeed = prefs[Keys.SHOW_WORD_SPEED] ?: false,
+            timingSyncMultiplier = (prefs[Keys.TIMING_SYNC_MULTIPLIER] ?: 1.0f).coerceIn(0.70f, 1.40f),
             selectedAmbientTrackId = prefs[Keys.SELECTED_AMBIENT_TRACK] ?: "",
             ambientVolume = (prefs[Keys.AMBIENT_VOLUME] ?: 0.35f).coerceIn(0f, 1f),
             allowedTreeUris = prefs[Keys.ALLOWED_TREE_URIS] ?: emptySet()
@@ -143,6 +161,32 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun setAutoFollowLiner(follow: Boolean) {
         context.readerDataStore.edit { it[Keys.AUTO_FOLLOW_LINER] = follow }
+    }
+
+    suspend fun setPhraseModeEnabled(enabled: Boolean) {
+        context.readerDataStore.edit { it[Keys.PHRASE_MODE_ENABLED] = enabled }
+    }
+
+    suspend fun setLinerStyle(style: LinerVisualStyle) {
+        context.readerDataStore.edit { it[Keys.LINER_STYLE] = style.name }
+    }
+
+    suspend fun setLinerTone(tone: LinerTone) {
+        context.readerDataStore.edit { it[Keys.LINER_TONE] = tone.name }
+    }
+
+    suspend fun setLinerStrength(strength: Float) {
+        context.readerDataStore.edit { it[Keys.LINER_STRENGTH] = strength.coerceIn(0.30f, 1.00f) }
+    }
+
+    suspend fun setShowWordSpeed(show: Boolean) {
+        context.readerDataStore.edit { it[Keys.SHOW_WORD_SPEED] = show }
+    }
+
+    suspend fun setTimingSyncMultiplier(multiplier: Float) {
+        context.readerDataStore.edit {
+            it[Keys.TIMING_SYNC_MULTIPLIER] = multiplier.coerceIn(0.70f, 1.40f)
+        }
     }
 
     suspend fun setSelectedAmbientTrackId(trackId: String) {

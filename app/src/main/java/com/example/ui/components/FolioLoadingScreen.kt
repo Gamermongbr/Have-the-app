@@ -1,7 +1,5 @@
 package com.example.ui.components
-
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -16,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,13 +27,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -69,98 +65,63 @@ fun FolioLoadingScreen(
     val transition = rememberInfiniteTransition(label = "studio_splash")
 
     val sweepProgress by transition.animateFloat(
-        initialValue = -0.35f,
-        targetValue = 1.35f,
+        initialValue = -0.30f,
+        targetValue = 1.30f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "beam_sweep"
-    )
-
-    val pulseAlpha by transition.animateFloat(
-        initialValue = 0.22f,
-        targetValue = 0.55f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1400, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "halo_pulse"
     )
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(
-                Brush.radialGradient(
+                Brush.verticalGradient(
                     colors = listOf(
+                        StudioSplashDeep,
                         StudioSplashMid,
                         StudioSplashDeep
-                    ),
-                    radius = 1200f
+                    )
                 )
             ),
         contentAlignment = Alignment.Center
     ) {
-        // Subtle studio geometric orbital rings & fine editorial framing
+        // Subtle architectural hairline margin framing — crisp editorial lines only, no circles
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val cx = size.width * 0.5f
-            val cy = size.height * 0.44f
-            val baseRadius = size.minDimension * 0.28f
+            val topRuleY = size.height * 0.24f
+            val bottomRuleY = size.height * 0.76f
+            val insetX = size.width * 0.14f
+            val ruleColor = Color.White.copy(alpha = 0.07f)
 
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        LuminousIndigo.copy(alpha = 0.16f * pulseAlpha + 0.06f),
-                        Color.Transparent
-                    ),
-                    center = Offset(cx, cy),
-                    radius = baseRadius * 2.1f
-                ),
-                radius = baseRadius * 2.1f,
-                center = Offset(cx, cy)
+            drawLine(
+                color = ruleColor,
+                start = Offset(insetX, topRuleY),
+                end = Offset(size.width - insetX, topRuleY),
+                strokeWidth = 0.8.dp.toPx()
             )
-
-            drawCircle(
-                color = LuminousIndigo.copy(alpha = 0.11f),
-                radius = baseRadius * 1.15f,
-                center = Offset(cx, cy),
-                style = Stroke(width = 1.dp.toPx())
-            )
-            drawCircle(
-                color = LinerAmberDark.copy(alpha = 0.08f),
-                radius = baseRadius * 1.55f,
-                center = Offset(cx, cy),
-                style = Stroke(width = 0.8.dp.toPx())
+            drawLine(
+                color = ruleColor,
+                start = Offset(insetX, bottomRuleY),
+                end = Offset(size.width - insetX, bottomRuleY),
+                strokeWidth = 0.8.dp.toPx()
             )
         }
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = 32.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 36.dp)
         ) {
-            // Sculpted Folio Studio Emblem
             Surface(
-                shape = RoundedCornerShape(30.dp),
+                shape = RoundedCornerShape(20.dp),
                 color = StudioSplashMid,
-                shadowElevation = 18.dp,
-                border = BorderStroke(
-                    width = 1.2.dp,
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            LuminousIndigo.copy(alpha = 0.55f),
-                            LinerAmberDark.copy(alpha = 0.45f)
-                        )
-                    )
-                ),
-                modifier = Modifier
-                    .size(104.dp)
-                    .graphicsLayer {
-                        val s = 0.985f + (pulseAlpha * 0.03f)
-                        scaleX = s
-                        scaleY = s
-                    }
+                shadowElevation = 12.dp,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                modifier = Modifier.size(84.dp)
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_folio_emblem),
@@ -168,11 +129,11 @@ fun FolioLoadingScreen(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(30.dp))
+                        .clip(RoundedCornerShape(20.dp))
                 )
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
             Text(
                 text = "Folio",
@@ -183,42 +144,50 @@ fun FolioLoadingScreen(
                 color = CreamInkPrimary
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            Text(
-                text = "PDF STUDIO & AUDIOBOOK READER",
-                fontFamily = PlusJakartaFontFamily,
-                fontWeight = FontWeight.Medium,
-                fontSize = 11.sp,
-                letterSpacing = 2.0.sp,
-                color = CreamInkSecondary.copy(alpha = 0.85f)
+            Box(
+                modifier = Modifier
+                    .width(28.dp)
+                    .height(2.dp)
+                    .background(LinerAmberDark.copy(alpha = 0.85f))
             )
 
-            Spacer(modifier = Modifier.height(34.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            // Modern luminous tracking beam progress indicator
+            Text(
+                text = "EDITORIAL PDF & AUDIO STUDIO",
+                fontFamily = PlusJakartaFontFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 10.5.sp,
+                letterSpacing = 2.4.sp,
+                color = CreamInkSecondary.copy(alpha = 0.82f)
+            )
+
+            Spacer(modifier = Modifier.height(30.dp))
+
+            // Sharp architectural horizontal progress rule
             Canvas(
                 modifier = Modifier
-                    .width(156.dp)
-                    .height(4.dp)
+                    .width(136.dp)
+                    .height(2.dp)
             ) {
                 val w = size.width
                 val h = size.height
-                drawRoundRect(
-                    color = Color.White.copy(alpha = 0.12f),
+                drawRect(
+                    color = Color.White.copy(alpha = 0.14f),
                     topLeft = Offset.Zero,
-                    size = Size(w, h),
-                    cornerRadius = CornerRadius(h, h)
+                    size = Size(w, h)
                 )
 
-                val beamW = w * 0.38f
+                val beamW = w * 0.42f
                 val beamLeft = (sweepProgress * w) - (beamW * 0.5f)
                 val clampedLeft = beamLeft.coerceIn(0f, w)
                 val clampedRight = (beamLeft + beamW).coerceIn(0f, w)
                 val visibleW = (clampedRight - clampedLeft).coerceAtLeast(0f)
 
                 if (visibleW > 1f) {
-                    drawRoundRect(
+                    drawRect(
                         brush = Brush.horizontalGradient(
                             colors = listOf(
                                 LinerAmberDark.copy(alpha = 0.15f),
@@ -230,8 +199,7 @@ fun FolioLoadingScreen(
                             endX = clampedLeft + visibleW
                         ),
                         topLeft = Offset(clampedLeft, 0f),
-                        size = Size(visibleW, h),
-                        cornerRadius = CornerRadius(h, h)
+                        size = Size(visibleW, h)
                     )
                 }
             }
@@ -247,20 +215,21 @@ fun ThemeTransitionOverlay(
     val isLight = targetMode == AppThemeMode.LIGHT
     val isPitchBlack = targetMode == AppThemeMode.OLED_BLACK
 
-    val bgCenter = when (targetMode) {
-        AppThemeMode.LIGHT -> PaperBackground
-        AppThemeMode.DARK -> StudioSplashMid
-        AppThemeMode.OLED_BLACK -> PitchBlackSurfaceVariant
-    }
-    val bgEdge = when (targetMode) {
+    val bgTop = when (targetMode) {
         AppThemeMode.LIGHT -> PaperSurfaceVariant
         AppThemeMode.DARK -> StudioSplashDeep
         AppThemeMode.OLED_BLACK -> PitchBlackBackground
     }
+    val bgMid = when (targetMode) {
+        AppThemeMode.LIGHT -> PaperBackground
+        AppThemeMode.DARK -> StudioSplashMid
+        AppThemeMode.OLED_BLACK -> PitchBlackSurfaceVariant
+    }
     val primaryText = if (isLight) InkPrimary else CreamInkPrimary
     val secondaryText = if (isLight) InkSecondary else CreamInkSecondary
-    val ringPrimary = if (isLight) EditorialCobalt else LuminousIndigo
-    val beamAccent = if (isLight) WarmGoldAccent else LinerAmberDark
+    val accentPrimary = if (isLight) EditorialCobalt else LuminousIndigo
+    val accentSecondary = if (isLight) WarmGoldAccent else LinerAmberDark
+    val ruleColor = (if (isLight) InkPrimary else Color.White).copy(alpha = if (isPitchBlack) 0.10f else 0.08f)
     val statusText = when (targetMode) {
         AppThemeMode.DARK -> stringResource(R.string.switching_to_dark_ink)
         AppThemeMode.OLED_BLACK -> stringResource(R.string.switching_to_pitch_black)
@@ -269,31 +238,21 @@ fun ThemeTransitionOverlay(
 
     val transition = rememberInfiniteTransition(label = "theme_transition")
     val sweepProgress by transition.animateFloat(
-        initialValue = -0.35f,
-        targetValue = 1.35f,
+        initialValue = -0.30f,
+        targetValue = 1.30f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "theme_beam_sweep"
-    )
-    val pulseAlpha by transition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 0.6f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "theme_halo_pulse"
     )
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(
-                Brush.radialGradient(
-                    colors = listOf(bgCenter, bgEdge),
-                    radius = 1200f
+                Brush.verticalGradient(
+                    colors = listOf(bgTop, bgMid, bgTop)
                 )
             )
             .pointerInput(Unit) {
@@ -307,27 +266,21 @@ fun ThemeTransitionOverlay(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val cx = size.width * 0.5f
-            val cy = size.height * 0.45f
-            val baseRadius = size.minDimension * 0.26f
+            val topRuleY = size.height * 0.28f
+            val bottomRuleY = size.height * 0.72f
+            val insetX = size.width * 0.16f
 
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        ringPrimary.copy(alpha = 0.15f * pulseAlpha + 0.05f),
-                        Color.Transparent
-                    ),
-                    center = Offset(cx, cy),
-                    radius = baseRadius * 2.0f
-                ),
-                radius = baseRadius * 2.0f,
-                center = Offset(cx, cy)
+            drawLine(
+                color = ruleColor,
+                start = Offset(insetX, topRuleY),
+                end = Offset(size.width - insetX, topRuleY),
+                strokeWidth = 0.8.dp.toPx()
             )
-            drawCircle(
-                color = ringPrimary.copy(alpha = if (isPitchBlack) 0.14f else 0.11f),
-                radius = baseRadius * 1.12f,
-                center = Offset(cx, cy),
-                style = Stroke(width = 1.dp.toPx())
+            drawLine(
+                color = ruleColor,
+                start = Offset(insetX, bottomRuleY),
+                end = Offset(size.width - insetX, bottomRuleY),
+                strokeWidth = 0.8.dp.toPx()
             )
         }
 
@@ -337,25 +290,14 @@ fun ThemeTransitionOverlay(
             modifier = Modifier.padding(horizontal = 32.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = bgCenter,
-                shadowElevation = if (isLight) 8.dp else 16.dp,
+                shape = RoundedCornerShape(18.dp),
+                color = bgMid,
+                shadowElevation = if (isLight) 6.dp else 12.dp,
                 border = BorderStroke(
-                    width = 1.2.dp,
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            ringPrimary.copy(alpha = 0.55f),
-                            beamAccent.copy(alpha = 0.45f)
-                        )
-                    )
+                    1.dp,
+                    (if (isLight) InkPrimary else Color.White).copy(alpha = 0.14f)
                 ),
-                modifier = Modifier
-                    .size(88.dp)
-                    .graphicsLayer {
-                        val s = 0.985f + (pulseAlpha * 0.03f)
-                        scaleX = s
-                        scaleY = s
-                    }
+                modifier = Modifier.size(74.dp)
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_folio_emblem),
@@ -363,11 +305,11 @@ fun ThemeTransitionOverlay(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(26.dp))
+                        .clip(RoundedCornerShape(18.dp))
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             Text(
                 text = stringResource(R.string.app_name),
@@ -384,25 +326,24 @@ fun ThemeTransitionOverlay(
                 text = statusText,
                 fontFamily = PlusJakartaFontFamily,
                 fontWeight = FontWeight.Medium,
-                fontSize = 13.sp,
-                letterSpacing = 0.4.sp,
+                fontSize = 12.5.sp,
+                letterSpacing = 0.5.sp,
                 color = secondaryText.copy(alpha = 0.9f)
             )
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(22.dp))
 
             Canvas(
                 modifier = Modifier
-                    .width(148.dp)
-                    .height(4.dp)
+                    .width(136.dp)
+                    .height(2.dp)
             ) {
                 val w = size.width
                 val h = size.height
-                drawRoundRect(
-                    color = (if (isLight) InkPrimary else Color.White).copy(alpha = 0.12f),
+                drawRect(
+                    color = (if (isLight) InkPrimary else Color.White).copy(alpha = 0.14f),
                     topLeft = Offset.Zero,
-                    size = Size(w, h),
-                    cornerRadius = CornerRadius(h, h)
+                    size = Size(w, h)
                 )
 
                 val beamW = w * 0.42f
@@ -412,20 +353,19 @@ fun ThemeTransitionOverlay(
                 val visibleW = (clampedRight - clampedLeft).coerceAtLeast(0f)
 
                 if (visibleW > 1f) {
-                    drawRoundRect(
+                    drawRect(
                         brush = Brush.horizontalGradient(
                             colors = listOf(
-                                beamAccent.copy(alpha = 0.2f),
-                                beamAccent,
-                                ringPrimary,
-                                beamAccent.copy(alpha = 0.2f)
+                                accentSecondary.copy(alpha = 0.2f),
+                                accentSecondary,
+                                accentPrimary,
+                                accentSecondary.copy(alpha = 0.2f)
                             ),
                             startX = clampedLeft,
                             endX = clampedLeft + visibleW
                         ),
                         topLeft = Offset(clampedLeft, 0f),
-                        size = Size(visibleW, h),
-                        cornerRadius = CornerRadius(h, h)
+                        size = Size(visibleW, h)
                     )
                 }
             }
