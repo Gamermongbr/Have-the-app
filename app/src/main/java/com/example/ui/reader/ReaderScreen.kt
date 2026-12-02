@@ -1,0 +1,1601 @@
+package com.example.ui.reader
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Contrast
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Spa
+import androidx.compose.material.icons.filled.ViewAgenda
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.data.model.PdfColorMode
+import com.example.data.model.PdfLayoutMode
+import com.example.data.model.PdfLine
+import com.example.data.model.TtsBackendMode
+import com.example.tts.NeuralVoiceCatalog
+import com.example.tts.TtsPlaybackState
+import com.example.ui.theme.LinerAmberDark
+import com.example.ui.theme.LinerAmberLight
+import com.example.ui.theme.LinerHighlightDark
+import com.example.ui.theme.LinerHighlightLight
+import com.example.ui.theme.LinerWordDark
+import com.example.ui.theme.LinerWordLight
+import com.example.ui.theme.ObsidianBackground
+import com.example.ui.theme.PaperSurface
+import com.example.ui.theme.PitchBlackBackground
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun ReaderScreen(
+    viewModel: ReaderViewModel,
+    onBack: () -> Unit
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Foreground audio service works even if notification permission is declined */ }
+
+    val ensureNotificationPermission = remember(context) {
+        {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
+
+    BackHandler { onBack() }
+
+    val isDarkInk = state.preferences.colorMode == PdfColorMode.DARK_INK ||
+        state.preferences.colorMode == PdfColorMode.PITCH_BLACK
+    val isPitchBlack = state.preferences.colorMode == PdfColorMode.PITCH_BLACK
+    val canvasBackground = when (state.preferences.colorMode) {
+        PdfColorMode.PITCH_BLACK -> PitchBlackBackground
+        PdfColorMode.DARK_INK -> ObsidianBackground
+        PdfColorMode.SEPIA -> MaterialTheme.colorScheme.surfaceVariant
+        PdfColorMode.ORIGINAL -> MaterialTheme.colorScheme.background
+    }
+
+    val activeVoiceLabel = remember(
+        state.preferences.ttsBackendMode,
+        state.preferences.selectedNeuralVoiceId,
+        state.preferences.selectedRawVoiceName,
+        state.ttsState.offlineVoices,
+        state.ttsState.engineLabel
+    ) {
+        if (state.preferences.ttsBackendMode == TtsBackendMode.NEURAL_MODEL) {
+            val neural = NeuralVoiceCatalog.findById(state.preferences.selectedNeuralVoiceId)
+            if (neural != null) {
+                "${neural.accentTag} • ${neural.displayName}"
+            } else {
+                "Neural Voices"
+            }
+        } else if (state.preferences.selectedRawVoiceName.isNotBlank()) {
+            state.ttsState.offlineVoices.firstOrNull {
+                it.voiceName == state.preferences.selectedRawVoiceName
+            }?.displayLabel ?: state.ttsState.engineLabel
+        } else {
+            state.ttsState.engineLabel
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(canvasBackground)
+    ) {
+        val doc = state.document
+        when {
+            state.isLoading -> {
+                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+            }
+
+            state.errorMessage != null || doc == null -> {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = state.errorMessage ?: "Unable to load PDF.",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.clickable(onClick = onBack)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.back_to_library),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+            }
+
+            else -> {
+                var zoomScale by remember { mutableFloatStateOf(1f) }
+                var panX by remember { mutableFloatStateOf(0f) }
+
+                val pageCount = doc.pageCount.coerceAtLeast(1)
+                val listState = rememberLazyListState(
+                    initialFirstVisibleItemIndex = state.currentPageIndex.coerceIn(0, pageCount - 1)
+                )
+                val pagerState = rememberPagerState(
+                    initialPage = state.currentPageIndex.coerceIn(0, pageCount - 1),
+                    pageCount = { pageCount }
+                )
+
+                LaunchedEffect(state.preferences.layoutMode) {
+                    if (state.preferences.layoutMode == PdfLayoutMode.SCROLL) {
+                        snapshotFlow { listState.firstVisibleItemIndex }
+                            .distinctUntilChanged()
+                            .collect { idx -> viewModel.onVisiblePageChanged(idx) }
+                    } else {
+                        snapshotFlow { pagerState.currentPage }
+                            .distinctUntilChanged()
+                            .collect { idx -> viewModel.onVisiblePageChanged(idx) }
+                    }
+                }
+
+                val activeTtsPage = state.ttsState.activePageIndex
+                val activeTtsLine = state.ttsState.activeLineIndex
+                val isPlaying = state.ttsState.playbackState == TtsPlaybackState.PLAYING
+
+                LaunchedEffect(
+                    activeTtsPage,
+                    activeTtsLine,
+                    isPlaying,
+                    state.preferences.layoutMode,
+                    state.preferences.autoFollowLiner
+                ) {
+                    if (isPlaying && state.preferences.autoFollowLiner) {
+                        if (state.preferences.layoutMode == PdfLayoutMode.PAGE_BY_PAGE) {
+                            if (pagerState.currentPage != activeTtsPage && activeTtsPage in 0 until pageCount) {
+                                pagerState.animateScrollToPage(activeTtsPage)
+                            }
+                        } else if (activeTtsPage in 0 until pageCount) {
+                            val pageData = state.pageTextMap[activeTtsPage]
+                            val lineTop = pageData?.lines?.getOrNull(activeTtsLine)?.topFraction ?: 0f
+                            val visibleItem = listState.layoutInfo.visibleItemsInfo.firstOrNull {
+                                it.index == activeTtsPage
+                            }
+                            if (visibleItem == null) {
+                                listState.animateScrollToItem(activeTtsPage)
+                            } else {
+                                val linePixelY = visibleItem.offset + (visibleItem.size * lineTop)
+                                val viewportHeight = listState.layoutInfo.viewportSize.height
+                                if (linePixelY < viewportHeight * 0.16f || linePixelY > viewportHeight * 0.62f) {
+                                    val desiredOffset = (visibleItem.size * lineTop - viewportHeight * 0.28f)
+                                        .roundToInt()
+                                        .coerceAtLeast(0)
+                                    listState.animateScrollToItem(activeTtsPage, desiredOffset)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val pageColorFilter = remember(state.preferences.colorMode) {
+                    buildPdfColorFilter(state.preferences.colorMode)
+                }
+
+                val activePageForLiner = if (state.ttsState.playbackState != TtsPlaybackState.IDLE) {
+                    state.ttsState.activePageIndex
+                } else {
+                    state.selectedLinePageIndex
+                }
+                val activeLineForLiner = if (state.ttsState.playbackState != TtsPlaybackState.IDLE) {
+                    state.ttsState.activeLineIndex
+                } else {
+                    state.selectedLineIndex
+                }
+
+                val transformableState = rememberTransformableState { zoomChange, panChange, _ ->
+                    val nextZoom = (zoomScale * zoomChange).coerceIn(1f, 2.8f)
+                    zoomScale = nextZoom
+                    panX = if (nextZoom > 1.02f) {
+                        (panX + panChange.x).coerceIn(-450f, 450f)
+                    } else {
+                        0f
+                    }
+                }
+
+                val density = LocalDensity.current
+
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .transformable(
+                            state = transformableState,
+                            canPan = { zoomScale > 1.02f },
+                            lockRotationOnZoomPan = true
+                        )
+                ) {
+                    val containerWidthPx = with(density) { maxWidth.toPx().roundToInt() }
+                    val targetRenderWidth = (containerWidthPx * 1.35f).roundToInt().coerceIn(800, 2000)
+
+                    if (state.preferences.layoutMode == PdfLayoutMode.SCROLL) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = zoomScale
+                                    scaleY = zoomScale
+                                    translationX = panX
+                                },
+                            contentPadding = PaddingValues(
+                                top = 92.dp,
+                                bottom = 210.dp,
+                                start = 10.dp,
+                                end = 10.dp
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            items(pageCount, key = { it }) { pageIndex ->
+                                LaunchedEffect(pageIndex) {
+                                    viewModel.ensurePageLoaded(pageIndex, targetRenderWidth)
+                                }
+                                val pageText = state.pageTextMap[pageIndex]
+                                val aspect = state.pageAspectRatios[pageIndex] ?: pageText?.aspectRatio ?: 0.7727f
+
+                                PdfPageCard(
+                                    pageIndex = pageIndex,
+                                    aspectRatio = aspect,
+                                    bitmap = state.pageBitmaps[pageIndex],
+                                    lines = pageText?.lines.orEmpty(),
+                                    hasLoadedText = pageText != null,
+                                    colorFilter = pageColorFilter,
+                                    isDarkInk = isDarkInk,
+                                    isPitchBlack = isPitchBlack,
+                                    activeLine = if (activePageForLiner == pageIndex) {
+                                        pageText?.lines?.getOrNull(activeLineForLiner)
+                                    } else {
+                                        null
+                                    },
+                                    isPlaying = isPlaying,
+                                    speechRate = state.preferences.speechRate,
+                                    charStart = if (activePageForLiner == pageIndex) state.ttsState.activeCharStart else 0,
+                                    charEnd = if (activePageForLiner == pageIndex) state.ttsState.activeCharEnd else 0,
+                                    hasWordRangeTracking = if (activePageForLiner == pageIndex) state.ttsState.hasWordRangeTracking else false,
+                                    onTapLine = { lineIdx -> viewModel.onLineTapped(pageIndex, lineIdx) },
+                                    onTapBlank = { viewModel.toggleChrome() },
+                                    onDoubleTap = {
+                                        zoomScale = if (zoomScale > 1.2f) 1f else 1.75f
+                                        if (zoomScale == 1f) panX = 0f
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = zoomScale
+                                    scaleY = zoomScale
+                                    translationX = panX
+                                },
+                            contentPadding = PaddingValues(
+                                top = 84.dp,
+                                bottom = 190.dp,
+                                start = 12.dp,
+                                end = 12.dp
+                            ),
+                            pageSpacing = 14.dp
+                        ) { pageIndex ->
+                            LaunchedEffect(pageIndex) {
+                                viewModel.ensurePageLoaded(pageIndex, targetRenderWidth)
+                            }
+                            val pageText = state.pageTextMap[pageIndex]
+                            val aspect = state.pageAspectRatios[pageIndex] ?: pageText?.aspectRatio ?: 0.7727f
+
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                PdfPageCard(
+                                    pageIndex = pageIndex,
+                                    aspectRatio = aspect,
+                                    bitmap = state.pageBitmaps[pageIndex],
+                                    lines = pageText?.lines.orEmpty(),
+                                    hasLoadedText = pageText != null,
+                                    colorFilter = pageColorFilter,
+                                    isDarkInk = isDarkInk,
+                                    isPitchBlack = isPitchBlack,
+                                    activeLine = if (activePageForLiner == pageIndex) {
+                                        pageText?.lines?.getOrNull(activeLineForLiner)
+                                    } else {
+                                        null
+                                    },
+                                    isPlaying = isPlaying,
+                                    speechRate = state.preferences.speechRate,
+                                    charStart = if (activePageForLiner == pageIndex) state.ttsState.activeCharStart else 0,
+                                    charEnd = if (activePageForLiner == pageIndex) state.ttsState.activeCharEnd else 0,
+                                    hasWordRangeTracking = if (activePageForLiner == pageIndex) state.ttsState.hasWordRangeTracking else false,
+                                    onTapLine = { lineIdx -> viewModel.onLineTapped(pageIndex, lineIdx) },
+                                    onTapBlank = { viewModel.toggleChrome() },
+                                    onDoubleTap = {
+                                        zoomScale = if (zoomScale > 1.2f) 1f else 1.75f
+                                        if (zoomScale == 1f) panX = 0f
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Top Floating Toolbar
+                AnimatedVisibility(
+                    visible = state.showChrome || isPlaying,
+                    enter = slideInVertically { -it } + fadeIn(),
+                    exit = slideOutVertically { -it } + fadeOut(),
+                    modifier = Modifier.align(Alignment.TopCenter)
+                ) {
+                    ReaderTopToolbar(
+                        title = doc.title,
+                        currentPage = state.currentPageIndex + 1,
+                        totalPages = doc.pageCount,
+                        layoutMode = state.preferences.layoutMode,
+                        colorMode = state.preferences.colorMode,
+                        onBack = onBack,
+                        onPagePillClick = { viewModel.openPageScrubber(true) },
+                        onToggleLayout = { viewModel.toggleLayoutMode() },
+                        onCycleColorMode = { viewModel.cycleColorMode() }
+                    )
+                }
+
+                // Bottom Audiobook Player Dock + Live Caption Strip
+                AnimatedVisibility(
+                    visible = state.showChrome ||
+                        state.ttsState.playbackState != TtsPlaybackState.IDLE ||
+                        state.ambientState.isPlaying,
+                    enter = slideInVertically { it } + fadeIn(),
+                    exit = slideOutVertically { it } + fadeOut(),
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                ) {
+                    ReaderBottomPlayerDock(
+                        ttsPlaybackState = state.ttsState.playbackState,
+                        activeLineKey = "${state.ttsState.activePageIndex}:${state.ttsState.activeLineIndex}:${state.ttsState.activeLineText}",
+                        activeLineText = state.ttsState.activeLineText,
+                        charStart = state.ttsState.activeCharStart,
+                        charEnd = state.ttsState.activeCharEnd,
+                        hasWordRangeTracking = state.ttsState.hasWordRangeTracking,
+                        showLiveCaption = state.preferences.showLiveCaption,
+                        voiceLabel = activeVoiceLabel,
+                        speechRate = state.preferences.speechRate,
+                        isAmbientActive = state.ambientState.isPlaying || state.ambientState.isLoading,
+                        ttsError = state.ttsState.errorMessage,
+                        onDismissTtsError = viewModel::clearTtsError,
+                        showRecenter = isPlaying && state.currentPageIndex != activeTtsPage,
+                        onRecenter = {
+                            scope.launch {
+                                if (state.preferences.layoutMode == PdfLayoutMode.SCROLL) {
+                                    listState.animateScrollToItem(activeTtsPage)
+                                } else {
+                                    pagerState.animateScrollToPage(activeTtsPage)
+                                }
+                            }
+                        },
+                        onPlayPause = {
+                            ensureNotificationPermission()
+                            viewModel.togglePlayPause()
+                        },
+                        onPreviousLine = { viewModel.stepPreviousLine() },
+                        onNextLine = { viewModel.stepNextLine() },
+                        onOpenVoiceStudio = { viewModel.openVoiceSheet(true) },
+                        onOpenAmbientStudio = { viewModel.openAmbientSheet(true) },
+                        onCycleSpeed = { viewModel.cycleSpeechSpeed() },
+                        onRateChange = viewModel::updateSpeechRate
+                    )
+                }
+
+                if (state.isVoiceSheetOpen) {
+                    VoiceStudioSheet(
+                        neuralCatalog = viewModel.neuralCatalog,
+                        neuralDownloadStates = state.neuralDownloadStates,
+                        availableEngines = state.ttsState.availableEngines,
+                        activeEnginePackage = state.ttsState.activeEnginePackage,
+                        offlineVoices = state.ttsState.offlineVoices,
+                        isLoadingDeviceVoices = state.ttsState.isLoadingVoices,
+                        engineLabel = state.ttsState.engineLabel,
+                        ttsError = state.ttsState.errorMessage,
+                        onDismissTtsError = viewModel::clearTtsError,
+                        preferences = state.preferences,
+                        onSelectBackendMode = viewModel::setTtsBackendMode,
+                        onSelectPreferredEngine = viewModel::selectPreferredDeviceEngine,
+                        onSelectDefaultDeviceVoice = viewModel::selectDefaultDeviceVoice,
+                        onSelectRawVoice = viewModel::selectRawDeviceVoice,
+                        onPreviewDeviceVoice = viewModel::previewDeviceVoice,
+                        onDownloadNeuralVoice = viewModel::downloadNeuralVoice,
+                        onCancelNeuralDownload = viewModel::cancelNeuralDownload,
+                        onDeleteNeuralVoice = viewModel::deleteNeuralVoice,
+                        onSelectNeuralVoice = viewModel::selectNeuralVoice,
+                        onPreviewNeuralVoice = viewModel::previewNeuralVoice,
+                        onRateChange = viewModel::updateSpeechRate,
+                        onPitchChange = viewModel::updateSpeechPitch,
+                        onToggleLiveCaption = viewModel::toggleLiveCaption,
+                        onToggleAutoFollow = viewModel::toggleAutoFollowLiner,
+                        onOpenSystemTtsSettings = {
+                            runCatching {
+                                context.startActivity(viewModel.getSystemTtsSettingsIntent())
+                            }
+                        },
+                        onInstallMoreVoices = {
+                            runCatching {
+                                context.startActivity(viewModel.getInstallOfflineVoicesIntent())
+                            }
+                        },
+                        onDismiss = { viewModel.openVoiceSheet(false) }
+                    )
+                }
+
+                if (state.isAmbientSheetOpen) {
+                    AmbientSoundSheet(
+                        ambientState = state.ambientState,
+                        onToggleTrack = { spec ->
+                            ensureNotificationPermission()
+                            viewModel.toggleAmbientTrack(spec)
+                        },
+                        onStopAmbient = viewModel::stopAmbient,
+                        onVolumeChange = viewModel::setAmbientVolume,
+                        onDeleteCached = viewModel::deleteCachedAmbient,
+                        onDismissError = viewModel::clearAmbientError,
+                        onDismiss = { viewModel.openAmbientSheet(false) }
+                    )
+                }
+
+                if (state.isPageScrubberOpen) {
+                    PageScrubberSheet(
+                        currentPage = state.currentPageIndex,
+                        pageCount = doc.pageCount,
+                        onSelectPage = { target ->
+                            viewModel.jumpToPage(target)
+                            scope.launch {
+                                if (state.preferences.layoutMode == PdfLayoutMode.SCROLL) {
+                                    listState.scrollToItem(target)
+                                } else {
+                                    pagerState.scrollToPage(target)
+                                }
+                            }
+                        },
+                        onDismiss = { viewModel.openPageScrubber(false) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfPageCard(
+    pageIndex: Int,
+    aspectRatio: Float,
+    bitmap: Bitmap?,
+    lines: List<PdfLine>,
+    hasLoadedText: Boolean,
+    colorFilter: ColorFilter?,
+    isDarkInk: Boolean,
+    isPitchBlack: Boolean,
+    activeLine: PdfLine?,
+    isPlaying: Boolean,
+    speechRate: Float,
+    charStart: Int,
+    charEnd: Int,
+    hasWordRangeTracking: Boolean,
+    onTapLine: (Int) -> Unit,
+    onTapBlank: () -> Unit,
+    onDoubleTap: () -> Unit
+) {
+    val safeAspect = aspectRatio.coerceIn(0.45f, 1.8f)
+
+    val wordSpans = remember(activeLine) {
+        if (activeLine == null) emptyList() else buildWordSpans(activeLine)
+    }
+
+    var fallbackWordIdx by remember(activeLine?.pageIndex, activeLine?.lineIndex) {
+        mutableIntStateOf(0)
+    }
+
+    LaunchedEffect(
+        activeLine?.pageIndex,
+        activeLine?.lineIndex,
+        hasWordRangeTracking,
+        if (hasWordRangeTracking) charStart else -1,
+        if (hasWordRangeTracking) charEnd else -1,
+        isPlaying,
+        speechRate,
+        wordSpans
+    ) {
+        if (activeLine == null || wordSpans.isEmpty()) {
+            fallbackWordIdx = 0
+            return@LaunchedEffect
+        }
+        if (hasWordRangeTracking && charEnd > charStart) {
+            val matched = wordSpans.indexOfFirst { span ->
+                charStart < span.endChar && charEnd > span.startChar
+            }
+            if (matched >= 0) {
+                fallbackWordIdx = matched
+            }
+            return@LaunchedEffect
+        }
+        if (!isPlaying) {
+            fallbackWordIdx = 0
+            return@LaunchedEffect
+        }
+
+        // Fallback word-by-word stepper when the TTS engine omits onRangeStart callbacks
+        fallbackWordIdx = 0
+        for (idx in 1 until wordSpans.size) {
+            val wordLen = (wordSpans[idx - 1].endChar - wordSpans[idx - 1].startChar).coerceAtLeast(2)
+            val wordMs = ((wordLen * 56f + 85f) / speechRate.coerceIn(0.50f, 2.00f)).toLong().coerceIn(110L, 620L)
+            delay(wordMs)
+            fallbackWordIdx = idx
+        }
+    }
+
+    val activeWord = remember(wordSpans, charStart, charEnd, hasWordRangeTracking, fallbackWordIdx) {
+        if (wordSpans.isEmpty()) {
+            null
+        } else if (hasWordRangeTracking && charEnd > charStart) {
+            wordSpans.firstOrNull { span ->
+                charStart < span.endChar && charEnd > span.startChar
+            } ?: wordSpans[fallbackWordIdx.coerceIn(0, wordSpans.lastIndex)]
+        } else {
+            wordSpans[fallbackWordIdx.coerceIn(0, wordSpans.lastIndex)]
+        }
+    }
+
+    // Lag-free Draw-phase word & line Animatables
+    val wordLeftAnim = remember { Animatable(0f) }
+    val wordRightAnim = remember { Animatable(0f) }
+    val wordTopAnim = remember { Animatable(0f) }
+    val wordBottomAnim = remember { Animatable(0f) }
+    var hadPreviousWord by remember(pageIndex) { mutableStateOf(false) }
+
+    LaunchedEffect(
+        activeLine?.pageIndex,
+        activeLine?.lineIndex,
+        activeWord?.startChar,
+        activeWord?.endChar
+    ) {
+        val line = activeLine
+        val word = activeWord
+        if (line == null || word == null) {
+            hadPreviousWord = false
+            return@LaunchedEffect
+        }
+        if (!hadPreviousWord) {
+            hadPreviousWord = true
+            wordLeftAnim.snapTo(word.leftFraction)
+            wordRightAnim.snapTo(word.rightFraction)
+            wordTopAnim.snapTo(line.topFraction)
+            wordBottomAnim.snapTo(line.bottomFraction)
+        } else {
+            val glideSpec = tween<Float>(durationMillis = 85, easing = FastOutSlowInEasing)
+            launch { wordLeftAnim.animateTo(word.leftFraction, glideSpec) }
+            launch { wordRightAnim.animateTo(word.rightFraction, glideSpec) }
+            launch { wordTopAnim.animateTo(line.topFraction, glideSpec) }
+            launch { wordBottomAnim.animateTo(line.bottomFraction, glideSpec) }
+        }
+    }
+
+    val linerBeamColor = if (isDarkInk) LinerAmberDark else LinerAmberLight
+    val wordPillColor = if (isDarkInk) LinerWordDark else LinerWordLight
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 780.dp)
+            .aspectRatio(safeAspect)
+            .testTag("pdf_page_$pageIndex"),
+        shape = RoundedCornerShape(10.dp),
+        color = when {
+            isPitchBlack -> PitchBlackBackground
+            isDarkInk -> ObsidianBackground
+            else -> PaperSurface
+        },
+        shadowElevation = if (isDarkInk) 0.dp else 4.dp,
+        border = BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outline.copy(
+                alpha = when {
+                    isPitchBlack -> 0.25f
+                    isDarkInk -> 0.45f
+                    else -> 0.35f
+                }
+            )
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(lines) {
+                    detectTapGestures(
+                        onDoubleTap = { onDoubleTap() },
+                        onTap = { offset ->
+                            if (lines.isEmpty()) {
+                                onTapBlank()
+                            } else {
+                                val normX = (offset.x / size.width).coerceIn(0f, 1f)
+                                val normY = (offset.y / size.height).coerceIn(0f, 1f)
+                                val hit = lines.firstOrNull { line ->
+                                    normY in (line.topFraction - 0.015f)..(line.bottomFraction + 0.015f) &&
+                                        normX in (line.leftFraction - 0.05f)..(line.rightFraction + 0.05f)
+                                } ?: lines.minByOrNull { line ->
+                                    val midY = (line.topFraction + line.bottomFraction) / 2f
+                                    abs(midY - normY)
+                                }?.takeIf { line ->
+                                    val midY = (line.topFraction + line.bottomFraction) / 2f
+                                    abs(midY - normY) <= 0.03f
+                                }
+
+                                if (hit != null) {
+                                    onTapLine(hit.lineIndex)
+                                } else {
+                                    onTapBlank()
+                                }
+                            }
+                        }
+                    )
+                }
+        ) {
+            if (bitmap != null && !bitmap.isRecycled) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "PDF Page ${pageIndex + 1}",
+                    contentScale = ContentScale.FillBounds,
+                    colorFilter = colorFilter,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                }
+            }
+
+            // Clean Word-by-Word Highlight with smooth Draw-phase glide
+            if (activeLine != null && activeWord != null) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val hPad = 2.dp.toPx()
+                    val vPad = 1.dp.toPx()
+
+                    val wordLeftX = (wordLeftAnim.value * w - hPad).coerceIn(0f, w)
+                    val minRightX = (wordLeftX + 6.dp.toPx()).coerceAtMost(w)
+                    val wordRightX = (wordRightAnim.value * w + hPad).coerceIn(minRightX, w)
+                    val wordTopY = (wordTopAnim.value * h - vPad).coerceIn(0f, h)
+                    val minBottomY = (wordTopY + 6.dp.toPx()).coerceAtMost(h)
+                    val wordBottomY = (wordBottomAnim.value * h + vPad).coerceIn(minBottomY, h)
+
+                    drawRoundRect(
+                        color = wordPillColor.copy(alpha = if (isDarkInk) 0.28f else 0.30f),
+                        topLeft = Offset(wordLeftX, wordTopY),
+                        size = Size(wordRightX - wordLeftX, wordBottomY - wordTopY),
+                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                    )
+
+                    val underlineY = (wordBottomY + 1.dp.toPx()).coerceAtMost(h - 2.dp.toPx())
+                    drawLine(
+                        color = linerBeamColor,
+                        start = Offset(wordLeftX, underlineY),
+                        end = Offset(wordRightX, underlineY),
+                        strokeWidth = 2.4.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+
+            if (hasLoadedText && lines.isEmpty()) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(12.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.no_text_layer_notice),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderTopToolbar(
+    title: String,
+    currentPage: Int,
+    totalPages: Int,
+    layoutMode: PdfLayoutMode,
+    colorMode: PdfColorMode,
+    onBack: () -> Unit,
+    onPagePillClick: () -> Unit,
+    onToggleLayout: () -> Unit,
+    onCycleColorMode: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("reader_back_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = stringResource(R.string.back_to_library)
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onPagePillClick)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .testTag("reader_page_pill")
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Page $currentPage of $totalPages",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            // Layout Mode Pill (Scroll vs Page-by-Page)
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onToggleLayout)
+                    .minimumInteractiveComponentSize()
+                    .testTag("layout_mode_toggle"),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = if (layoutMode == PdfLayoutMode.SCROLL) {
+                            Icons.Filled.ViewAgenda
+                        } else {
+                            Icons.AutoMirrored.Filled.MenuBook
+                        },
+                        contentDescription = "Switch layout mode",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (layoutMode == PdfLayoutMode.SCROLL) {
+                            stringResource(R.string.mode_scroll)
+                        } else {
+                            stringResource(R.string.mode_page)
+                        },
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            // Color Mode Pill (Original -> Dark Ink -> Pitch Black -> Warm Sepia)
+            val isDarkPill = colorMode == PdfColorMode.DARK_INK || colorMode == PdfColorMode.PITCH_BLACK
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onCycleColorMode)
+                    .minimumInteractiveComponentSize()
+                    .testTag("color_mode_toggle"),
+                shape = RoundedCornerShape(12.dp),
+                color = if (isDarkPill) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant
+                }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Contrast,
+                        contentDescription = "Switch PDF color mode",
+                        modifier = Modifier.size(16.dp),
+                        tint = if (isDarkPill) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                    Text(
+                        text = when (colorMode) {
+                            PdfColorMode.ORIGINAL -> stringResource(R.string.color_original)
+                            PdfColorMode.DARK_INK -> stringResource(R.string.color_dark_ink)
+                            PdfColorMode.PITCH_BLACK -> stringResource(R.string.color_pitch_black)
+                            PdfColorMode.SEPIA -> stringResource(R.string.color_sepia)
+                        },
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ReaderBottomPlayerDock(
+    ttsPlaybackState: TtsPlaybackState,
+    activeLineKey: String,
+    activeLineText: String,
+    charStart: Int,
+    charEnd: Int,
+    hasWordRangeTracking: Boolean,
+    showLiveCaption: Boolean,
+    voiceLabel: String,
+    speechRate: Float,
+    isAmbientActive: Boolean,
+    ttsError: String?,
+    onDismissTtsError: () -> Unit,
+    showRecenter: Boolean,
+    onRecenter: () -> Unit,
+    onPlayPause: () -> Unit,
+    onPreviousLine: () -> Unit,
+    onNextLine: () -> Unit,
+    onOpenVoiceStudio: () -> Unit,
+    onOpenAmbientStudio: () -> Unit,
+    onCycleSpeed: () -> Unit,
+    onRateChange: (Float) -> Unit
+) {
+    val isPlaying = ttsPlaybackState == TtsPlaybackState.PLAYING
+    var showSpeedPopup by remember { mutableStateOf(false) }
+
+    val captionWordBounds = remember(activeLineText) {
+        val bounds = mutableListOf<Pair<Int, Int>>()
+        var i = 0
+        while (i < activeLineText.length) {
+            while (i < activeLineText.length && activeLineText[i].isWhitespace()) i++
+            if (i >= activeLineText.length) break
+            val s = i
+            while (i < activeLineText.length && !activeLineText[i].isWhitespace()) i++
+            bounds.add(s to i)
+        }
+        bounds
+    }
+
+    var captionFallbackIdx by remember(activeLineKey) { mutableIntStateOf(0) }
+    LaunchedEffect(activeLineKey, activeLineText, isPlaying, hasWordRangeTracking, speechRate, captionWordBounds) {
+        if (!isPlaying || hasWordRangeTracking || captionWordBounds.isEmpty()) {
+            captionFallbackIdx = 0
+            return@LaunchedEffect
+        }
+        captionFallbackIdx = 0
+        for (idx in 1 until captionWordBounds.size) {
+            val wordLen = (captionWordBounds[idx - 1].second - captionWordBounds[idx - 1].first).coerceAtLeast(2)
+            val wordMs = ((wordLen * 56f + 85f) / speechRate.coerceIn(0.50f, 2.00f)).toLong().coerceIn(110L, 620L)
+            delay(wordMs)
+            captionFallbackIdx = idx
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (!ttsError.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onDismissTtsError),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                shadowElevation = 4.dp
+            ) {
+                Text(
+                    text = ttsError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                )
+            }
+        }
+        if (showRecenter) {
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onRecenter),
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shadowElevation = 4.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CenterFocusStrong,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Text(
+                        text = stringResource(R.string.follow_liner),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = showLiveCaption && activeLineText.isNotBlank()) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 680.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.98f),
+                tonalElevation = 4.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.GraphicEq,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                    val (effectiveStart, effectiveEnd) = if (hasWordRangeTracking && charEnd > charStart) {
+                        charStart to charEnd
+                    } else if (isPlaying && captionWordBounds.isNotEmpty()) {
+                        captionWordBounds[captionFallbackIdx.coerceIn(0, captionWordBounds.lastIndex)]
+                    } else {
+                        0 to 0
+                    }
+                    val captionAnnotated = buildAnnotatedString {
+                        val safeStart = effectiveStart.coerceIn(0, activeLineText.length)
+                        val safeEnd = effectiveEnd.coerceIn(safeStart, activeLineText.length)
+                        if (isPlaying && safeEnd > safeStart) {
+                            append(activeLineText.substring(0, safeStart))
+                            withStyle(
+                                SpanStyle(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            ) {
+                                append(activeLineText.substring(safeStart, safeEnd))
+                            }
+                            append(activeLineText.substring(safeEnd))
+                        } else {
+                            append(activeLineText)
+                        }
+                    }
+                    Text(
+                        text = captionAnnotated,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 680.dp),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.98f),
+            tonalElevation = 6.dp,
+            shadowElevation = 8.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenVoiceStudio)
+                        .minimumInteractiveComponentSize()
+                        .testTag("voice_studio_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.RecordVoiceOver,
+                            contentDescription = stringResource(R.string.voice_studio),
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = voiceLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(
+                        onClick = onPreviousLine,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("prev_line_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SkipPrevious,
+                            contentDescription = stringResource(R.string.previous_line)
+                        )
+                    }
+
+                    FilledIconButton(
+                        onClick = onPlayPause,
+                        modifier = Modifier
+                            .size(50.dp)
+                            .testTag("play_pause_button"),
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (isPlaying) {
+                                stringResource(R.string.pause_narration)
+                            } else {
+                                stringResource(R.string.play_narration)
+                            },
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onNextLine,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("next_line_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SkipNext,
+                            contentDescription = stringResource(R.string.next_line)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenAmbientStudio)
+                        .minimumInteractiveComponentSize()
+                        .testTag("ambient_sounds_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isAmbientActive) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Spa,
+                            contentDescription = stringResource(R.string.ambient_sounds),
+                            modifier = Modifier.size(18.dp),
+                            tint = if (isAmbientActive) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                Box {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .combinedClickable(
+                                onClick = onCycleSpeed,
+                                onLongClick = { showSpeedPopup = true }
+                            )
+                            .minimumInteractiveComponentSize()
+                            .testTag("speed_pill_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (showSpeedPopup) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        }
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%.2gx", speechRate),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (showSpeedPopup) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
+                        )
+                    }
+
+                    if (showSpeedPopup) {
+                        val density = LocalDensity.current
+                        val popupOffsetY = with(density) { (-74).dp.roundToPx() }
+                        Popup(
+                            alignment = Alignment.BottomEnd,
+                            offset = IntOffset(0, popupOffsetY),
+                            onDismissRequest = { showSpeedPopup = false },
+                            properties = PopupProperties(focusable = true)
+                        ) {
+                            SpeedSliderPopupCard(
+                                speechRate = speechRate,
+                                onRateChange = onRateChange,
+                                onClose = { showSpeedPopup = false }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeedSliderPopupCard(
+    speechRate: Float,
+    onRateChange: (Float) -> Unit,
+    onClose: () -> Unit
+) {
+    val clampedRate = speechRate.coerceIn(0.50f, 2.00f)
+
+    Surface(
+        modifier = Modifier
+            .width(296.dp)
+            .testTag("speed_slider_popup"),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 8.dp,
+        shadowElevation = 14.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.narration_speed_title),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    text = String.format(Locale.US, "%.2fx", clampedRate),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                IconButton(
+                    onClick = {
+                        val next = (((clampedRate - 0.05f) * 20f).roundToInt() / 20f).coerceIn(0.50f, 2.00f)
+                        onRateChange(next)
+                    },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Remove,
+                        contentDescription = "Decrease speed"
+                    )
+                }
+
+                Slider(
+                    value = clampedRate,
+                    onValueChange = { raw ->
+                        val stepped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.50f, 2.00f)
+                        onRateChange(stepped)
+                    },
+                    valueRange = 0.50f..2.00f,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("custom_speed_slider")
+                )
+
+                IconButton(
+                    onClick = {
+                        val next = (((clampedRate + 0.05f) * 20f).roundToInt() / 20f).coerceIn(0.50f, 2.00f)
+                        onRateChange(next)
+                    },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = "Increase speed"
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                listOf(0.75f, 1.00f, 1.25f, 1.50f, 1.75f).forEach { preset ->
+                    val isSelected = abs(clampedRate - preset) < 0.02f
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onRateChange(preset) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        }
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%.2gx", preset),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onClose) {
+                    Text(text = "Done")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PageScrubberSheet(
+    currentPage: Int,
+    pageCount: Int,
+    onSelectPage: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var sliderValue by remember(currentPage) { mutableFloatStateOf(currentPage.toFloat()) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.jump_to_page),
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Text(
+                    text = "Page ${sliderValue.roundToInt() + 1} of $pageCount",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            if (pageCount > 1) {
+                Slider(
+                    value = sliderValue,
+                    onValueChange = { sliderValue = it },
+                    valueRange = 0f..(pageCount - 1).toFloat(),
+                    steps = (pageCount - 2).coerceAtLeast(0),
+                    onValueChangeFinished = {
+                        onSelectPage(sliderValue.roundToInt())
+                    }
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+private data class PdfWordSpan(
+    val startChar: Int,
+    val endChar: Int,
+    val leftFraction: Float,
+    val rightFraction: Float
+)
+
+private fun buildWordSpans(line: PdfLine): List<PdfWordSpan> {
+    val text = line.speechText
+    if (text.isBlank()) return emptyList()
+    val boxes = line.charBoxes
+    val spans = mutableListOf<PdfWordSpan>()
+    var i = 0
+    while (i < text.length) {
+        while (i < text.length && text[i].isWhitespace()) i++
+        if (i >= text.length) break
+        val start = i
+        while (i < text.length && !text[i].isWhitespace()) i++
+        val end = i
+
+        val (leftF, rightF) = if (boxes.size > start) {
+            val sub = boxes.subList(start, min(end, boxes.size))
+            var minL = Float.MAX_VALUE
+            var maxR = 0f
+            for (b in sub) {
+                minL = min(minL, b.leftFraction)
+                maxR = max(maxR, b.rightFraction)
+            }
+            minL.coerceIn(0f, 1f) to maxR.coerceIn(minL, 1f)
+        } else {
+            val total = text.length.coerceAtLeast(1).toFloat()
+            val spanW = (line.rightFraction - line.leftFraction).coerceAtLeast(0.01f)
+            val l = line.leftFraction + spanW * (start / total)
+            val r = line.leftFraction + spanW * (end / total)
+            l.coerceIn(0f, 1f) to r.coerceIn(l, 1f)
+        }
+        spans.add(PdfWordSpan(start, end, leftF, rightF))
+    }
+    return spans
+}
+
+private fun buildPdfColorFilter(mode: PdfColorMode): ColorFilter? {
+    return when (mode) {
+        PdfColorMode.ORIGINAL -> null
+        PdfColorMode.SEPIA -> ColorFilter.colorMatrix(
+            ColorMatrix(
+                floatArrayOf(
+                    1.0f, 0f, 0f, 0f, 0f,
+                    0f, 0.94f, 0f, 0f, 0f,
+                    0f, 0f, 0.84f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+        )
+        PdfColorMode.DARK_INK -> {
+            val d = 0.28f
+            val o = -0.56f
+            ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        d, o, o, 0f, 234f,
+                        o, d, o, 0f, 236f,
+                        o, o, d, 0f, 241f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
+        PdfColorMode.PITCH_BLACK -> {
+            // Pure #000000 OLED pitch-black paper with crisp high-legibility off-white ink
+            val d = 0.18f
+            val o = -0.55f
+            ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        d, o, o, 0f, 232f,
+                        o, d, o, 0f, 232f,
+                        o, o, d, 0f, 236f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
+    }
+}

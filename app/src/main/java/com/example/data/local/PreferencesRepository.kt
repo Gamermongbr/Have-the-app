@@ -1,0 +1,162 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.AppThemeMode
+import com.example.data.model.PdfColorMode
+import com.example.data.model.PdfLayoutMode
+import com.example.data.model.ReaderPreferences
+import com.example.data.model.TtsBackendMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.readerDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "folio_reader_prefs"
+)
+
+class PreferencesRepository(private val context: Context) {
+    private object Keys {
+        val LAYOUT_MODE = stringPreferencesKey("layout_mode")
+        val COLOR_MODE = stringPreferencesKey("color_mode")
+        val APP_DARK_THEME = booleanPreferencesKey("app_dark_theme")
+        val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
+        val TTS_BACKEND_MODE = stringPreferencesKey("tts_backend_mode")
+        val PREFERRED_DEVICE_ENGINE = stringPreferencesKey("preferred_device_engine")
+        val SELECTED_RAW_VOICE = stringPreferencesKey("selected_raw_voice")
+        val SELECTED_NEURAL_VOICE = stringPreferencesKey("selected_neural_voice")
+        val SPEECH_RATE = floatPreferencesKey("speech_rate")
+        val SPEECH_PITCH = floatPreferencesKey("speech_pitch")
+        val SHOW_LIVE_CAPTION = booleanPreferencesKey("show_live_caption")
+        val AUTO_FOLLOW_LINER = booleanPreferencesKey("auto_follow_liner")
+        val SELECTED_AMBIENT_TRACK = stringPreferencesKey("selected_ambient_track")
+        val AMBIENT_VOLUME = floatPreferencesKey("ambient_volume")
+        val ALLOWED_TREE_URIS = stringSetPreferencesKey("allowed_tree_uris")
+    }
+
+    val preferencesFlow: Flow<ReaderPreferences> = context.readerDataStore.data.map { prefs ->
+        val legacyDark = prefs[Keys.APP_DARK_THEME] ?: false
+        val resolvedThemeMode = prefs[Keys.APP_THEME_MODE]?.let {
+            runCatching { AppThemeMode.valueOf(it) }.getOrNull()
+        } ?: if (legacyDark) AppThemeMode.DARK else AppThemeMode.LIGHT
+
+        ReaderPreferences(
+            layoutMode = prefs[Keys.LAYOUT_MODE]?.let {
+                runCatching { PdfLayoutMode.valueOf(it) }.getOrNull()
+            } ?: PdfLayoutMode.SCROLL,
+            colorMode = prefs[Keys.COLOR_MODE]?.let {
+                runCatching { PdfColorMode.valueOf(it) }.getOrNull()
+            } ?: PdfColorMode.ORIGINAL,
+            appDarkTheme = resolvedThemeMode != AppThemeMode.LIGHT,
+            appThemeMode = resolvedThemeMode,
+            ttsBackendMode = prefs[Keys.TTS_BACKEND_MODE]?.let {
+                runCatching { TtsBackendMode.valueOf(it) }.getOrNull()
+            } ?: TtsBackendMode.DEVICE_PREFERRED,
+            preferredDeviceEnginePackage = prefs[Keys.PREFERRED_DEVICE_ENGINE] ?: "",
+            selectedRawVoiceName = prefs[Keys.SELECTED_RAW_VOICE] ?: "",
+            selectedNeuralVoiceId = prefs[Keys.SELECTED_NEURAL_VOICE] ?: "",
+            speechRate = (prefs[Keys.SPEECH_RATE] ?: 1.0f).coerceIn(0.50f, 2.00f),
+            speechPitch = (prefs[Keys.SPEECH_PITCH] ?: 1.0f).coerceIn(0.85f, 1.15f),
+            showLiveCaption = prefs[Keys.SHOW_LIVE_CAPTION] ?: true,
+            autoFollowLiner = prefs[Keys.AUTO_FOLLOW_LINER] ?: true,
+            selectedAmbientTrackId = prefs[Keys.SELECTED_AMBIENT_TRACK] ?: "",
+            ambientVolume = (prefs[Keys.AMBIENT_VOLUME] ?: 0.35f).coerceIn(0f, 1f),
+            allowedTreeUris = prefs[Keys.ALLOWED_TREE_URIS] ?: emptySet()
+        )
+    }
+
+    suspend fun setLayoutMode(mode: PdfLayoutMode) {
+        context.readerDataStore.edit { it[Keys.LAYOUT_MODE] = mode.name }
+    }
+
+    suspend fun setColorMode(mode: PdfColorMode) {
+        context.readerDataStore.edit {
+            it[Keys.COLOR_MODE] = mode.name
+            when (mode) {
+                PdfColorMode.DARK_INK -> {
+                    it[Keys.APP_DARK_THEME] = true
+                    it[Keys.APP_THEME_MODE] = AppThemeMode.DARK.name
+                }
+                PdfColorMode.PITCH_BLACK -> {
+                    it[Keys.APP_DARK_THEME] = true
+                    it[Keys.APP_THEME_MODE] = AppThemeMode.OLED_BLACK.name
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    suspend fun setAppThemeMode(mode: AppThemeMode) {
+        context.readerDataStore.edit {
+            it[Keys.APP_THEME_MODE] = mode.name
+            it[Keys.APP_DARK_THEME] = mode != AppThemeMode.LIGHT
+        }
+    }
+
+    suspend fun setAppDarkTheme(dark: Boolean) {
+        setAppThemeMode(if (dark) AppThemeMode.DARK else AppThemeMode.LIGHT)
+    }
+
+    suspend fun setTtsBackendMode(mode: TtsBackendMode) {
+        context.readerDataStore.edit { it[Keys.TTS_BACKEND_MODE] = mode.name }
+    }
+
+    suspend fun setPreferredDeviceEngine(packageName: String) {
+        context.readerDataStore.edit {
+            it[Keys.TTS_BACKEND_MODE] = TtsBackendMode.DEVICE_PREFERRED.name
+            it[Keys.PREFERRED_DEVICE_ENGINE] = packageName
+            it[Keys.SELECTED_RAW_VOICE] = ""
+        }
+    }
+
+    suspend fun selectDeviceVoice(rawVoiceName: String) {
+        context.readerDataStore.edit {
+            it[Keys.TTS_BACKEND_MODE] = TtsBackendMode.DEVICE_PREFERRED.name
+            it[Keys.SELECTED_RAW_VOICE] = rawVoiceName
+        }
+    }
+
+    suspend fun selectNeuralVoice(neuralVoiceId: String) {
+        context.readerDataStore.edit {
+            it[Keys.TTS_BACKEND_MODE] = TtsBackendMode.NEURAL_MODEL.name
+            it[Keys.SELECTED_NEURAL_VOICE] = neuralVoiceId
+        }
+    }
+
+    suspend fun setSpeechRate(rate: Float) {
+        context.readerDataStore.edit { it[Keys.SPEECH_RATE] = rate.coerceIn(0.50f, 2.00f) }
+    }
+
+    suspend fun setSpeechPitch(pitch: Float) {
+        context.readerDataStore.edit { it[Keys.SPEECH_PITCH] = pitch.coerceIn(0.85f, 1.15f) }
+    }
+
+    suspend fun setShowLiveCaption(show: Boolean) {
+        context.readerDataStore.edit { it[Keys.SHOW_LIVE_CAPTION] = show }
+    }
+
+    suspend fun setAutoFollowLiner(follow: Boolean) {
+        context.readerDataStore.edit { it[Keys.AUTO_FOLLOW_LINER] = follow }
+    }
+
+    suspend fun setSelectedAmbientTrackId(trackId: String) {
+        context.readerDataStore.edit { it[Keys.SELECTED_AMBIENT_TRACK] = trackId }
+    }
+
+    suspend fun setAmbientVolume(volume: Float) {
+        context.readerDataStore.edit { it[Keys.AMBIENT_VOLUME] = volume.coerceIn(0f, 1f) }
+    }
+
+    suspend fun addAllowedTreeUri(uriString: String) {
+        context.readerDataStore.edit { prefs ->
+            val current = prefs[Keys.ALLOWED_TREE_URIS] ?: emptySet()
+            prefs[Keys.ALLOWED_TREE_URIS] = current + uriString
+        }
+    }
+}

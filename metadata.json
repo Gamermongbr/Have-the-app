@@ -1,0 +1,8 @@
+{
+  "name": "Remix Folio",
+  "description": "Editorial PDF reader with adaptive dark ink mode, scroll or page layouts, and realistic line-by-line voice narration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
