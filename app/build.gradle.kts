@@ -21,9 +21,6 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    ndk {
-      abiFilters += listOf("arm64-v8a", "x86_64")
-    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -54,9 +51,24 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      ndk {
+        abiFilters += listOf("arm64-v8a", "x86_64")
+      }
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
+    }
+    create("compact") {
+      isDebuggable = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      isCrunchPngs = true
+      matchingFallbacks += listOf("release", "debug")
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      signingConfig = signingConfigs.getByName("debugConfig")
+      ndk {
+        abiFilters += listOf("arm64-v8a")
+      }
     }
   }
   compileOptions {
@@ -81,6 +93,9 @@ android {
     resources.excludes.add("META-INF/NOTICE")
     resources.excludes.add("META-INF/NOTICE.txt")
     resources.excludes.add("META-INF/DEPENDENCIES")
+    resources.excludes.add("sherpa-onnx/native/**")
+    resources.excludes.add("org/bouncycastle/pqc/**")
+    resources.excludes.add("DebugProbesKt.bin")
   }
   androidResources {
     noCompress += listOf("onnx", "bin", "fst", "txt")
@@ -167,8 +182,8 @@ dependencies {
 }
 
 tasks.register<Copy>("exportDebugApk") {
-  dependsOn("assembleDebug")
-  from(layout.buildDirectory.file("outputs/apk/debug/app-debug.apk"))
+  dependsOn("assembleCompact")
+  from(layout.buildDirectory.file("outputs/apk/compact/app-compact.apk"))
   into(rootProject.layout.projectDirectory.dir("APK"))
   rename { "Folio.apk" }
 }

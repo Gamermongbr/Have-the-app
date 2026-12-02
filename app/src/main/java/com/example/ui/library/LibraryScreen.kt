@@ -1093,9 +1093,12 @@ private fun PdfThumbnailBox(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
         shadowElevation = 2.dp
     ) {
-        if (thumbnail != null && !thumbnail.isRecycled) {
+        val imageBitmap = remember(thumbnail) {
+            thumbnail?.takeIf { !it.isRecycled }?.asImageBitmap()
+        }
+        if (imageBitmap != null) {
             Image(
-                bitmap = thumbnail.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "PDF first page preview",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

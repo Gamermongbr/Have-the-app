@@ -23,6 +23,7 @@ import com.example.data.model.TtsBackendMode
 import com.example.tts.NeuralVoiceCatalog
 import com.example.tts.TtsPlaybackState
 import com.example.tts.TtsUiState
+import kotlin.math.abs
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,6 +76,13 @@ class ReaderViewModel(
     )
 
     private val _internal = MutableStateFlow(InternalState())
+    private val inFlightRenderPages = mutableSetOf<Int>()
+    private val inFlightTextPages = mutableSetOf<Int>()
+
+    companion object {
+        private const val DEFAULT_RENDER_WIDTH_PX = 1120
+        private const val BITMAP_WINDOW_RADIUS = 7
+    }
 
     val neuralCatalog: List<NeuralVoiceModelSpec> = NeuralVoiceCatalog.models
 
@@ -156,21 +164,44 @@ class ReaderViewModel(
             }
 
             preloadPagesWindow(doc, startPage)
-            preloadAllTextInBackground(doc)
+            preloadAllTextInBackground(doc, startPage)
         }
     }
 
-    private fun preloadAllTextInBackground(doc: PdfDocumentEntity) {
+    private fun preloadAllTextInBackground(doc: PdfDocumentEntity, priorityPage: Int) {
         viewModelScope.launch {
-            for (pageIndex in 0 until doc.pageCount) {
-                if (!_internal.value.pageTextMap.containsKey(pageIndex)) {
-                    val data = repository.pdfEngine.extractPageLines(doc.id, doc.uriString, pageIndex)
+            val pendingBatch = mutableMapOf<Int, PdfPageTextData>()
+            val pendingAspects = mutableMapOf<Int, Float>()
+            repository.pdfEngine.extractDocumentPages(
+                documentId = doc.id,
+                uriString = doc.uriString,
+                totalPages = doc.pageCount,
+                priorityPage = priorityPage
+            ) { pageData ->
+                pendingBatch[pageData.pageIndex] = pageData
+                pendingAspects[pageData.pageIndex] = pageData.aspectRatio
+                // Batch UI state updates to avoid flooding main thread with 100+ state emissions
+                if (pendingBatch.size >= 4 || pageData.pageIndex == priorityPage) {
+                    val flushText = pendingBatch.toMap()
+                    val flushAspects = pendingAspects.toMap()
+                    pendingBatch.clear()
+                    pendingAspects.clear()
                     _internal.update { state ->
                         state.copy(
-                            pageTextMap = state.pageTextMap + (pageIndex to data),
-                            pageAspectRatios = state.pageAspectRatios + (pageIndex to data.aspectRatio)
+                            pageTextMap = state.pageTextMap + flushText,
+                            pageAspectRatios = state.pageAspectRatios + flushAspects
                         )
                     }
+                }
+            }
+            if (pendingBatch.isNotEmpty()) {
+                val flushText = pendingBatch.toMap()
+                val flushAspects = pendingAspects.toMap()
+                _internal.update { state ->
+                    state.copy(
+                        pageTextMap = state.pageTextMap + flushText,
+                        pageAspectRatios = state.pageAspectRatios + flushAspects
+                    )
                 }
             }
         }
@@ -178,36 +209,74 @@ class ReaderViewModel(
 
     private fun preloadPagesWindow(doc: PdfDocumentEntity, centerPage: Int) {
         viewModelScope.launch {
-            val start = (centerPage - 1).coerceAtLeast(0)
-            val end = (centerPage + 2).coerceAtMost(doc.pageCount - 1)
+            val start = (centerPage - 2).coerceAtLeast(0)
+            val end = (centerPage + 3).coerceAtMost(doc.pageCount - 1)
             (start..end).map { idx ->
                 async {
-                    ensurePageLoaded(idx, targetWidthPx = 1280)
+                    ensurePageLoaded(idx, targetWidthPx = DEFAULT_RENDER_WIDTH_PX)
                 }
             }.awaitAll()
+            trimBitmapWindow(centerPage)
         }
     }
 
-    fun ensurePageLoaded(pageIndex: Int, targetWidthPx: Int = 1280) {
+    private fun trimBitmapWindow(centerPage: Int) {
+        _internal.update { state ->
+            if (state.pageBitmaps.size <= BITMAP_WINDOW_RADIUS * 2 + 2) {
+                state
+            } else {
+                val kept = state.pageBitmaps.filterKeys { pageIdx ->
+                    abs(pageIdx - centerPage) <= BITMAP_WINDOW_RADIUS
+                }
+                if (kept.size == state.pageBitmaps.size) state else state.copy(pageBitmaps = kept)
+            }
+        }
+    }
+
+    fun ensurePageLoaded(pageIndex: Int, targetWidthPx: Int = DEFAULT_RENDER_WIDTH_PX) {
         val doc = _internal.value.document ?: return
         if (pageIndex !in 0 until doc.pageCount) return
 
-        viewModelScope.launch {
-            if (!_internal.value.pageBitmaps.containsKey(pageIndex)) {
-                val bmp = repository.pdfEngine.renderPage(doc.id, doc.uriString, pageIndex, targetWidthPx)
-                if (bmp != null) {
-                    _internal.update { state ->
-                        state.copy(pageBitmaps = state.pageBitmaps + (pageIndex to bmp))
+        val existingBmp = _internal.value.pageBitmaps[pageIndex]
+        val needsBitmap = existingBmp == null || existingBmp.isRecycled
+        val needsText = !_internal.value.pageTextMap.containsKey(pageIndex)
+
+        if (needsBitmap && inFlightRenderPages.add(pageIndex)) {
+            viewModelScope.launch {
+                try {
+                    val bmp = repository.pdfEngine.renderPage(
+                        doc.id,
+                        doc.uriString,
+                        pageIndex,
+                        targetWidthPx.coerceIn(720, DEFAULT_RENDER_WIDTH_PX)
+                    )
+                    if (bmp != null && !bmp.isRecycled) {
+                        _internal.update { state ->
+                            val center = state.currentPageIndex
+                            val updated = (state.pageBitmaps + (pageIndex to bmp)).filterKeys { idx ->
+                                idx == pageIndex || abs(idx - center) <= BITMAP_WINDOW_RADIUS
+                            }
+                            state.copy(pageBitmaps = updated)
+                        }
                     }
+                } finally {
+                    inFlightRenderPages.remove(pageIndex)
                 }
             }
-            if (!_internal.value.pageTextMap.containsKey(pageIndex)) {
-                val textData = repository.pdfEngine.extractPageLines(doc.id, doc.uriString, pageIndex)
-                _internal.update { state ->
-                    state.copy(
-                        pageTextMap = state.pageTextMap + (pageIndex to textData),
-                        pageAspectRatios = state.pageAspectRatios + (pageIndex to textData.aspectRatio)
-                    )
+        }
+
+        if (needsText && inFlightTextPages.add(pageIndex)) {
+            viewModelScope.launch {
+                try {
+                    val textData = repository.pdfEngine.extractPageLines(doc.id, doc.uriString, pageIndex)
+                    _internal.update { state ->
+                        state.copy(
+                            pageTextMap = state.pageTextMap + (pageIndex to textData),
+                            pageAspectRatios = state.pageAspectRatios + (pageIndex to textData.aspectRatio)
+                        )
+                    }
+                } finally {
+                    inFlightTextPages.remove(pageIndex)
                 }
             }
         }

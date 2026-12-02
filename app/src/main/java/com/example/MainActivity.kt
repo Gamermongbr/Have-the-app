@@ -10,7 +10,6 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -56,23 +55,24 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 val startedAt = SystemClock.elapsedRealtime()
                 val loaded = container.preferencesRepository.preferencesFlow.first()
+                initialPrefs = loaded
                 withContext(Dispatchers.IO) {
                     container.pdfRepository.ensureStarterSamples()
                 }
                 val elapsed = SystemClock.elapsedRealtime() - startedAt
-                val remaining = (1150L - elapsed).coerceAtLeast(0L)
+                val remaining = (650L - elapsed).coerceAtLeast(0L)
                 if (remaining > 0L) delay(remaining)
-                initialPrefs = loaded
                 isBootstrapReady = true
             }
 
-            val activeThemeMode = if (isBootstrapReady && initialPrefs != null) {
-                val livePrefs by container.preferencesRepository.preferencesFlow
-                    .collectAsStateWithLifecycle(initialValue = initialPrefs!!)
-                livePrefs.appThemeMode
+            val prefsReady = initialPrefs
+            val livePrefsState = if (prefsReady != null) {
+                container.preferencesRepository.preferencesFlow
+                    .collectAsStateWithLifecycle(initialValue = prefsReady)
             } else {
-                AppThemeMode.DARK
+                null
             }
+            val activeThemeMode = livePrefsState?.value?.appThemeMode ?: AppThemeMode.DARK
 
             var pendingThemeTransition by remember { mutableStateOf<AppThemeMode?>(null) }
 
@@ -103,25 +103,25 @@ class MainActivity : ComponentActivity() {
             FolioTheme(themeMode = activeThemeMode) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        Crossfade(
-                            targetState = isBootstrapReady && initialPrefs != null,
-                            animationSpec = tween(durationMillis = 260),
-                            label = "app_bootstrap"
-                        ) { ready ->
-                            if (!ready) {
-                                FolioLoadingScreen()
-                            } else {
-                                FolioNavHost(
-                                    container = container,
-                                    incomingPdfUri = pendingPdfUri,
-                                    onIncomingUriHandled = { pendingPdfUri = null },
-                                    onRequestThemeChange = { nextMode ->
-                                        if (pendingThemeTransition == null) {
-                                            pendingThemeTransition = nextMode
-                                        }
+                        if (prefsReady != null) {
+                            FolioNavHost(
+                                container = container,
+                                incomingPdfUri = pendingPdfUri,
+                                onIncomingUriHandled = { pendingPdfUri = null },
+                                onRequestThemeChange = { nextMode ->
+                                    if (pendingThemeTransition == null) {
+                                        pendingThemeTransition = nextMode
                                     }
-                                )
-                            }
+                                }
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = !isBootstrapReady || prefsReady == null,
+                            exit = fadeOut(animationSpec = tween(durationMillis = 240)),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            FolioLoadingScreen()
                         }
 
                         AnimatedVisibility(

@@ -341,7 +341,7 @@ fun ReaderScreen(
                         )
                 ) {
                     val containerWidthPx = with(density) { maxWidth.toPx().roundToInt() }
-                    val targetRenderWidth = (containerWidthPx * 1.35f).roundToInt().coerceIn(800, 2000)
+                    val targetRenderWidth = containerWidthPx.coerceIn(720, 1120)
 
                     if (state.preferences.layoutMode == PdfLayoutMode.SCROLL) {
                         LazyColumn(
@@ -362,9 +362,16 @@ fun ReaderScreen(
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            items(pageCount, key = { it }) { pageIndex ->
-                                LaunchedEffect(pageIndex) {
-                                    viewModel.ensurePageLoaded(pageIndex, targetRenderWidth)
+                            items(
+                                count = pageCount,
+                                key = { it },
+                                contentType = { "pdf_page" }
+                            ) { pageIndex ->
+                                val pageBitmap = state.pageBitmaps[pageIndex]
+                                LaunchedEffect(pageIndex, pageBitmap == null) {
+                                    if (pageBitmap == null || pageBitmap.isRecycled) {
+                                        viewModel.ensurePageLoaded(pageIndex, targetRenderWidth)
+                                    }
                                 }
                                 val pageText = state.pageTextMap[pageIndex]
                                 val aspect = state.pageAspectRatios[pageIndex] ?: pageText?.aspectRatio ?: 0.7727f
@@ -372,7 +379,7 @@ fun ReaderScreen(
                                 PdfPageCard(
                                     pageIndex = pageIndex,
                                     aspectRatio = aspect,
-                                    bitmap = state.pageBitmaps[pageIndex],
+                                    bitmap = pageBitmap,
                                     lines = pageText?.lines.orEmpty(),
                                     hasLoadedText = pageText != null,
                                     colorFilter = pageColorFilter,
@@ -405,6 +412,8 @@ fun ReaderScreen(
                     } else {
                         HorizontalPager(
                             state = pagerState,
+                            key = { it },
+                            beyondViewportPageCount = 1,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
@@ -420,8 +429,11 @@ fun ReaderScreen(
                             ),
                             pageSpacing = 14.dp
                         ) { pageIndex ->
-                            LaunchedEffect(pageIndex) {
-                                viewModel.ensurePageLoaded(pageIndex, targetRenderWidth)
+                            val pageBitmap = state.pageBitmaps[pageIndex]
+                            LaunchedEffect(pageIndex, pageBitmap == null) {
+                                if (pageBitmap == null || pageBitmap.isRecycled) {
+                                    viewModel.ensurePageLoaded(pageIndex, targetRenderWidth)
+                                }
                             }
                             val pageText = state.pageTextMap[pageIndex]
                             val aspect = state.pageAspectRatios[pageIndex] ?: pageText?.aspectRatio ?: 0.7727f
@@ -847,9 +859,12 @@ private fun PdfPageCard(
                     )
                 }
         ) {
-            if (bitmap != null && !bitmap.isRecycled) {
+            val imageBitmap = remember(bitmap) {
+                bitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+            }
+            if (imageBitmap != null) {
                 Image(
-                    bitmap = bitmap.asImageBitmap(),
+                    bitmap = imageBitmap,
                     contentDescription = "PDF Page ${pageIndex + 1}",
                     contentScale = ContentScale.FillBounds,
                     colorFilter = colorFilter,
@@ -860,7 +875,31 @@ private fun PdfPageCard(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                    val skeletonTint = if (isDarkInk) {
+                        Color.White.copy(alpha = 0.06f)
+                    } else {
+                        Color.Black.copy(alpha = 0.05f)
+                    }
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val padX = size.width * 0.11f
+                        val startY = size.height * 0.14f
+                        val stepY = size.height * 0.055f
+                        for (row in 0..10) {
+                            val y = startY + row * stepY
+                            val endX = if (row % 4 == 3) size.width * 0.64f else size.width - padX
+                            drawLine(
+                                color = skeletonTint,
+                                start = Offset(padX, y),
+                                end = Offset(endX, y),
+                                strokeWidth = 4.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                        }
+                    }
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(26.dp),
+                        strokeWidth = 2.5.dp
+                    )
                 }
             }
 

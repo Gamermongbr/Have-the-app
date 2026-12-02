@@ -18,28 +18,34 @@ import com.example.data.model.PdfCharBox
 import com.example.data.model.PdfLine
 import com.example.data.model.PdfPageTextData
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 
 class PdfEngine(private val context: Context) {
 
     @Volatile
     private var pdfBoxInitialized = false
     private val renderMutex = Mutex()
-    private val textCache = mutableMapOf<String, PdfPageTextData>()
+    private val textMutex = Mutex()
+    private val textCache = ConcurrentHashMap<String, PdfPageTextData>()
 
     private val maxCacheKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt() / 6
-    private val bitmapCache = object : LruCache<String, Bitmap>(maxCacheKb.coerceAtLeast(16 * 1024)) {
+    private val bitmapCache = object : LruCache<String, Bitmap>(maxCacheKb.coerceIn(16 * 1024, 96 * 1024)) {
         override fun sizeOf(key: String, value: Bitmap): Int {
             return value.byteCount / 1024
         }
@@ -228,7 +234,7 @@ class PdfEngine(private val context: Context) {
         pageIndex: Int,
         targetWidthPx: Int
     ): Bitmap? = withContext(Dispatchers.IO) {
-        val safeWidth = targetWidthPx.coerceIn(240, 2200)
+        val safeWidth = normalizeRenderWidth(targetWidthPx)
         val cacheKey = "$documentId:$pageIndex:$safeWidth"
         bitmapCache.get(cacheKey)?.let { cached ->
             if (!cached.isRecycled) return@withContext cached
@@ -246,7 +252,7 @@ class PdfEngine(private val context: Context) {
                         if (pageIndex !in 0 until renderer.pageCount) return@withLock null
                         renderer.openPage(pageIndex).use { page ->
                             val aspect = if (page.width > 0) page.height.toFloat() / page.width.toFloat() else 1.294f
-                            val targetHeight = (safeWidth * aspect).toInt().coerceIn(240, 3400)
+                            val targetHeight = (safeWidth * aspect).toInt().coerceIn(240, 2600)
                             val bitmap = Bitmap.createBitmap(safeWidth, targetHeight, Bitmap.Config.ARGB_8888)
                             val canvas = Canvas(bitmap)
                             canvas.drawColor(Color.WHITE)
@@ -260,6 +266,13 @@ class PdfEngine(private val context: Context) {
         }.getOrNull()
     }
 
+    private fun normalizeRenderWidth(targetWidthPx: Int): Int {
+        return when {
+            targetWidthPx <= 320 -> targetWidthPx.coerceIn(180, 320)
+            else -> targetWidthPx.coerceIn(720, 1120)
+        }
+    }
+
     suspend fun extractPageLines(
         documentId: String,
         uriString: String,
@@ -269,36 +282,104 @@ class PdfEngine(private val context: Context) {
         textCache[cacheKey]?.let { return@withContext it }
 
         ensurePdfBox()
-        val result = runCatching {
-            val uri = Uri.parse(uriString)
-            openInputStream(uri)?.use { stream ->
-                PDDocument.load(stream).use { doc ->
-                    if (pageIndex !in 0 until doc.numberOfPages) {
-                        return@use PdfPageTextData(pageIndex, 0.7727f, emptyList())
+        textMutex.withLock {
+            textCache[cacheKey]?.let { return@withLock it }
+            val result = runCatching {
+                val uri = Uri.parse(uriString)
+                openInputStream(uri)?.use { stream ->
+                    PDDocument.load(stream, MemoryUsageSetting.setupMixed(4L * 1024L * 1024L)).use { doc ->
+                        extractSinglePageFromDoc(doc, pageIndex)
                     }
-                    val pdPage = doc.getPage(pageIndex)
-                    val box = pdPage.cropBox ?: pdPage.mediaBox
-                    val rotation = pdPage.rotation
-                    val pageWidth = if (rotation == 90 || rotation == 270) box.height else box.width
-                    val pageHeight = if (rotation == 90 || rotation == 270) box.width else box.height
-                    val aspect = if (pageHeight > 0f) pageWidth / pageHeight else 0.7727f
+                } ?: PdfPageTextData(pageIndex, 0.7727f, emptyList())
+            }.getOrElse {
+                PdfPageTextData(pageIndex, 0.7727f, emptyList())
+            }
 
-                    val stripper = LineBoundingBoxStripper(pageWidth, pageHeight).apply {
-                        startPage = pageIndex + 1
-                        endPage = pageIndex + 1
-                        sortByPosition = true
-                    }
-                    stripper.getText(doc)
-                    val lines = stripper.buildLines(pageIndex)
-                    PdfPageTextData(pageIndex = pageIndex, aspectRatio = aspect, lines = lines)
-                }
-            } ?: PdfPageTextData(pageIndex, 0.7727f, emptyList())
-        }.getOrElse {
-            PdfPageTextData(pageIndex, 0.7727f, emptyList())
+            textCache[cacheKey] = result
+            result
         }
+    }
 
-        textCache[cacheKey] = result
-        result
+    suspend fun extractDocumentPages(
+        documentId: String,
+        uriString: String,
+        totalPages: Int,
+        priorityPage: Int,
+        onPageReady: (PdfPageTextData) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val orderedPages = buildPriorityOrder(totalPages, priorityPage).filter { pageIdx ->
+            !textCache.containsKey("$documentId:$pageIdx")
+        }
+        if (orderedPages.isEmpty()) return@withContext
+
+        ensurePdfBox()
+        textMutex.withLock {
+            val remaining = orderedPages.filter { !textCache.containsKey("$documentId:$it") }
+            if (remaining.isEmpty()) return@withLock
+
+            runCatching {
+                val uri = Uri.parse(uriString)
+                openInputStream(uri)?.use { stream ->
+                    PDDocument.load(stream, MemoryUsageSetting.setupMixed(4L * 1024L * 1024L)).use { doc ->
+                        for (pageIdx in remaining) {
+                            currentCoroutineContext().ensureActive()
+                            val key = "$documentId:$pageIdx"
+                            val cached = textCache[key]
+                            val extracted = cached ?: extractSinglePageFromDoc(doc, pageIdx).also {
+                                textCache[key] = it
+                            }
+                            onPageReady(extracted)
+                            yield()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun extractSinglePageFromDoc(doc: PDDocument, pageIndex: Int): PdfPageTextData {
+        if (pageIndex !in 0 until doc.numberOfPages) {
+            return PdfPageTextData(pageIndex, 0.7727f, emptyList())
+        }
+        val pdPage = doc.getPage(pageIndex)
+        val box = pdPage.cropBox ?: pdPage.mediaBox
+        val rotation = pdPage.rotation
+        val pageWidth = if (rotation == 90 || rotation == 270) box.height else box.width
+        val pageHeight = if (rotation == 90 || rotation == 270) box.width else box.height
+        val aspect = if (pageHeight > 0f) pageWidth / pageHeight else 0.7727f
+
+        val stripper = LineBoundingBoxStripper(pageWidth, pageHeight).apply {
+            startPage = pageIndex + 1
+            endPage = pageIndex + 1
+            sortByPosition = true
+        }
+        stripper.getText(doc)
+        val lines = stripper.buildLines(pageIndex)
+        return PdfPageTextData(pageIndex = pageIndex, aspectRatio = aspect, lines = lines)
+    }
+
+    private fun buildPriorityOrder(totalPages: Int, priorityPage: Int): List<Int> {
+        if (totalPages <= 0) return emptyList()
+        val center = priorityPage.coerceIn(0, totalPages - 1)
+        val ordered = ArrayList<Int>(totalPages)
+        val seen = BooleanArray(totalPages)
+        ordered.add(center)
+        seen[center] = true
+        var offset = 1
+        while (ordered.size < totalPages) {
+            val right = center + offset
+            if (right < totalPages && !seen[right]) {
+                ordered.add(right)
+                seen[right] = true
+            }
+            val left = center - offset
+            if (left >= 0 && !seen[left]) {
+                ordered.add(left)
+                seen[left] = true
+            }
+            offset++
+        }
+        return ordered
     }
 
     fun clearCacheForDocument(documentId: String) {
