@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import com.example.audio.AmbientAudioEngine
 import com.example.audio.FolioAudioCoordinator
+import com.example.data.dictionary.EnglishDictionaryRepository
 import com.example.data.local.FolioDatabase
 import com.example.data.local.PreferencesRepository
 import com.example.data.model.DevicePdfFile
@@ -22,7 +23,8 @@ class PdfRepository(
     val preferencesRepository: PreferencesRepository,
     val ttsEngine: OfflineTtsEngine,
     val ambientEngine: AmbientAudioEngine,
-    val audioCoordinator: FolioAudioCoordinator
+    val audioCoordinator: FolioAudioCoordinator,
+    val dictionaryRepository: EnglishDictionaryRepository
 ) {
     private val dao = database.pdfDocumentDao()
 
@@ -77,6 +79,32 @@ class PdfRepository(
                 lastPageIndex = 0,
                 lastLineIndex = 0,
                 fileSizeBytes = meta.sizeBytes,
+                lastOpenedAt = System.currentTimeMillis(),
+                isSample = false
+            )
+            dao.upsertDocument(doc)
+            doc
+        }
+    }
+
+    suspend fun importLocalBookFile(file: java.io.File, displayTitle: String): Result<PdfDocumentEntity> {
+        val uri = Uri.fromFile(file)
+        val uriString = uri.toString()
+        val existing = dao.getDocumentByUri(uriString)
+        if (existing != null) {
+            return Result.success(existing)
+        }
+        val inspected = pdfEngine.inspectPdfUri(uri)
+        return inspected.map { meta ->
+            val cleanTitle = displayTitle.trim().ifBlank { meta.title }
+            val doc = PdfDocumentEntity(
+                id = PdfEngine.createDocumentId(),
+                title = cleanTitle,
+                uriString = uriString,
+                pageCount = meta.pageCount.coerceAtLeast(1),
+                lastPageIndex = 0,
+                lastLineIndex = 0,
+                fileSizeBytes = file.length(),
                 lastOpenedAt = System.currentTimeMillis(),
                 isSample = false
             )

@@ -6,6 +6,30 @@ import com.example.data.model.AmbientSoundSpec
 object AmbientAudioCatalog {
     val tracks: List<AmbientSoundSpec> = listOf(
         AmbientSoundSpec(
+            id = "brown_noise",
+            title = "Deep Brown Noise",
+            subtitle = "Warm low-frequency rumble for deep reading focus",
+            category = AmbientCategory.FOCUS,
+            sourceLabel = "Built-in Studio Loop",
+            url = "builtin://brown_noise"
+        ),
+        AmbientSoundSpec(
+            id = "pink_noise",
+            title = "Soft Pink Noise",
+            subtitle = "Balanced velvet acoustic warmth, gentle on ears",
+            category = AmbientCategory.FOCUS,
+            sourceLabel = "Built-in Studio Loop",
+            url = "builtin://pink_noise"
+        ),
+        AmbientSoundSpec(
+            id = "white_noise",
+            title = "Satin White Noise",
+            subtitle = "Air-filtered studio white noise with zero harsh hiss",
+            category = AmbientCategory.FOCUS,
+            sourceLabel = "Built-in Studio Loop",
+            url = "builtin://white_noise"
+        ),
+        AmbientSoundSpec(
             id = "ocean_waves",
             title = "Ocean Waves",
             subtitle = "Rolling sea waves crashing gently on a rocky shore",
@@ -76,14 +100,6 @@ object AmbientAudioCatalog {
             category = AmbientCategory.NIGHT,
             sourceLabel = "Google Sound Library",
             url = "https://actions.google.com/sounds/v1/ambiences/crickets_with_distant_traffic.ogg"
-        ),
-        AmbientSoundSpec(
-            id = "white_noise",
-            title = "Pure White Noise",
-            subtitle = "Seamless studio-filtered noise for deep focus",
-            category = AmbientCategory.FOCUS,
-            sourceLabel = "Built-in Studio Loop",
-            url = "builtin://white_noise"
         ),
         AmbientSoundSpec(
             id = "reading_cafe",

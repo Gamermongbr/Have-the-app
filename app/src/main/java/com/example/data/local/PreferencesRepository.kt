@@ -6,12 +6,15 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AppThemeMode
 import com.example.data.model.LinerTone
 import com.example.data.model.LinerVisualStyle
+import com.example.data.model.NeuralAccelProvider
+import com.example.data.model.NeuralComputeMode
 import com.example.data.model.PdfColorMode
 import com.example.data.model.PdfLayoutMode
 import com.example.data.model.ReaderPreferences
@@ -33,6 +36,9 @@ class PreferencesRepository(private val context: Context) {
         val PREFERRED_DEVICE_ENGINE = stringPreferencesKey("preferred_device_engine")
         val SELECTED_RAW_VOICE = stringPreferencesKey("selected_raw_voice")
         val SELECTED_NEURAL_VOICE = stringPreferencesKey("selected_neural_voice")
+        val SELECTED_NEURAL_SPEAKER_ID = intPreferencesKey("selected_neural_speaker_id")
+        val NEURAL_COMPUTE_MODE = stringPreferencesKey("neural_compute_mode")
+        val NEURAL_ACCEL_PROVIDER = stringPreferencesKey("neural_accel_provider")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val SPEECH_PITCH = floatPreferencesKey("speech_pitch")
         val SHOW_LIVE_CAPTION = booleanPreferencesKey("show_live_caption")
@@ -46,6 +52,7 @@ class PreferencesRepository(private val context: Context) {
         val SELECTED_AMBIENT_TRACK = stringPreferencesKey("selected_ambient_track")
         val AMBIENT_VOLUME = floatPreferencesKey("ambient_volume")
         val ALLOWED_TREE_URIS = stringSetPreferencesKey("allowed_tree_uris")
+        val TAP_WORD_FOR_DICTIONARY = booleanPreferencesKey("tap_word_for_dictionary")
     }
 
     val preferencesFlow: Flow<ReaderPreferences> = context.readerDataStore.data.map { prefs ->
@@ -69,6 +76,13 @@ class PreferencesRepository(private val context: Context) {
             preferredDeviceEnginePackage = prefs[Keys.PREFERRED_DEVICE_ENGINE] ?: "",
             selectedRawVoiceName = prefs[Keys.SELECTED_RAW_VOICE] ?: "",
             selectedNeuralVoiceId = prefs[Keys.SELECTED_NEURAL_VOICE] ?: "",
+            selectedNeuralSpeakerId = (prefs[Keys.SELECTED_NEURAL_SPEAKER_ID] ?: 0).coerceAtLeast(0),
+            neuralComputeMode = prefs[Keys.NEURAL_COMPUTE_MODE]?.let {
+                runCatching { NeuralComputeMode.valueOf(it) }.getOrNull()
+            } ?: NeuralComputeMode.FAST,
+            neuralAccelProvider = prefs[Keys.NEURAL_ACCEL_PROVIDER]?.let {
+                runCatching { NeuralAccelProvider.valueOf(it) }.getOrNull()
+            } ?: NeuralAccelProvider.CPU,
             speechRate = (prefs[Keys.SPEECH_RATE] ?: 1.0f).coerceIn(0.50f, 2.00f),
             speechPitch = (prefs[Keys.SPEECH_PITCH] ?: 1.0f).coerceIn(0.85f, 1.15f),
             showLiveCaption = prefs[Keys.SHOW_LIVE_CAPTION] ?: true,
@@ -85,7 +99,8 @@ class PreferencesRepository(private val context: Context) {
             timingSyncMultiplier = (prefs[Keys.TIMING_SYNC_MULTIPLIER] ?: 1.0f).coerceIn(0.70f, 1.40f),
             selectedAmbientTrackId = prefs[Keys.SELECTED_AMBIENT_TRACK] ?: "",
             ambientVolume = (prefs[Keys.AMBIENT_VOLUME] ?: 0.35f).coerceIn(0f, 1f),
-            allowedTreeUris = prefs[Keys.ALLOWED_TREE_URIS] ?: emptySet()
+            allowedTreeUris = prefs[Keys.ALLOWED_TREE_URIS] ?: emptySet(),
+            tapWordForDictionary = prefs[Keys.TAP_WORD_FOR_DICTIONARY] ?: false
         )
     }
 
@@ -140,11 +155,20 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun selectNeuralVoice(neuralVoiceId: String) {
+    suspend fun selectNeuralVoice(neuralVoiceId: String, speakerId: Int = 0) {
         context.readerDataStore.edit {
             it[Keys.TTS_BACKEND_MODE] = TtsBackendMode.NEURAL_MODEL.name
             it[Keys.SELECTED_NEURAL_VOICE] = neuralVoiceId
+            it[Keys.SELECTED_NEURAL_SPEAKER_ID] = speakerId.coerceAtLeast(0)
         }
+    }
+
+    suspend fun setNeuralComputeMode(mode: NeuralComputeMode) {
+        context.readerDataStore.edit { it[Keys.NEURAL_COMPUTE_MODE] = mode.name }
+    }
+
+    suspend fun setNeuralAccelProvider(provider: NeuralAccelProvider) {
+        context.readerDataStore.edit { it[Keys.NEURAL_ACCEL_PROVIDER] = provider.name }
     }
 
     suspend fun setSpeechRate(rate: Float) {
@@ -202,5 +226,9 @@ class PreferencesRepository(private val context: Context) {
             val current = prefs[Keys.ALLOWED_TREE_URIS] ?: emptySet()
             prefs[Keys.ALLOWED_TREE_URIS] = current + uriString
         }
+    }
+
+    suspend fun setTapWordForDictionary(enabled: Boolean) {
+        context.readerDataStore.edit { it[Keys.TAP_WORD_FOR_DICTIONARY] = enabled }
     }
 }

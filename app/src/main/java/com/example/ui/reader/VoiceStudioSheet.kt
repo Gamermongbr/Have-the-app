@@ -1,5 +1,6 @@
 package com.example.ui.reader
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -28,10 +29,15 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.RecordVoiceOver
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -53,7 +59,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -75,6 +83,8 @@ import com.example.data.model.DeviceOfflineVoice
 import com.example.data.model.DeviceTtsEngineInfo
 import com.example.data.model.LinerTone
 import com.example.data.model.LinerVisualStyle
+import com.example.data.model.NeuralAccelProvider
+import com.example.data.model.NeuralComputeMode
 import com.example.data.model.NeuralDownloadState
 import com.example.data.model.NeuralVoiceModelSpec
 import com.example.data.model.ReaderPreferences
@@ -93,6 +103,7 @@ fun VoiceStudioSheet(
     offlineVoices: List<DeviceOfflineVoice>,
     isLoadingDeviceVoices: Boolean,
     engineLabel: String,
+    boostReport: String,
     ttsError: String?,
     onDismissTtsError: () -> Unit,
     preferences: ReaderPreferences,
@@ -102,10 +113,13 @@ fun VoiceStudioSheet(
     onSelectRawVoice: (DeviceOfflineVoice) -> Unit,
     onPreviewDeviceVoice: (DeviceOfflineVoice?) -> Unit,
     onDownloadNeuralVoice: (NeuralVoiceModelSpec) -> Unit,
+    onRepairNeuralVoice: (NeuralVoiceModelSpec) -> Unit,
     onCancelNeuralDownload: (String) -> Unit,
     onDeleteNeuralVoice: (String) -> Unit,
-    onSelectNeuralVoice: (NeuralVoiceModelSpec) -> Unit,
-    onPreviewNeuralVoice: (NeuralVoiceModelSpec) -> Unit,
+    onSelectNeuralVoice: (NeuralVoiceModelSpec, Int) -> Unit,
+    onPreviewNeuralVoice: (NeuralVoiceModelSpec, Int) -> Unit,
+    onSelectNeuralComputeMode: (NeuralComputeMode) -> Unit,
+    onSelectNeuralAccelProvider: (NeuralAccelProvider) -> Unit,
     onRateChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
     onToggleLiveCaption: (Boolean) -> Unit,
@@ -121,10 +135,15 @@ fun VoiceStudioSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var activeTab by remember {
-        mutableStateOf(preferences.ttsBackendMode)
-    }
+    var activeTab by remember { mutableStateOf(preferences.ttsBackendMode) }
     var filter by remember { mutableStateOf(VoiceAccentFilter.ALL) }
+    var expandedModelId by remember(preferences.selectedNeuralVoiceId) {
+        mutableStateOf(preferences.selectedNeuralVoiceId)
+    }
+
+    LaunchedEffect(preferences.ttsBackendMode) {
+        activeTab = preferences.ttsBackendMode
+    }
 
     val filteredNeuralModels = remember(neuralCatalog, filter) {
         when (filter) {
@@ -132,16 +151,45 @@ fun VoiceStudioSheet(
             VoiceAccentFilter.AMERICAN -> neuralCatalog.filter { it.accentTag == "US" }
             VoiceAccentFilter.BRITISH -> neuralCatalog.filter { it.accentTag == "UK" }
             VoiceAccentFilter.MALE -> neuralCatalog.filter { it.isMale }
+            VoiceAccentFilter.MULTI_SPEAKER -> neuralCatalog.filter { it.isMultiSpeaker }
+        }
+    }
+
+    val downloadedNeuralModels = remember(filteredNeuralModels, neuralDownloadStates) {
+        filteredNeuralModels.filter { spec ->
+            neuralDownloadStates[spec.id] is NeuralDownloadState.Downloaded
+        }
+    }
+
+    val onlineNeuralModels = remember(filteredNeuralModels, neuralDownloadStates) {
+        filteredNeuralModels.filter { spec ->
+            neuralDownloadStates[spec.id] !is NeuralDownloadState.Downloaded
+        }
+    }
+
+    val totalDownloadedPacks = remember(neuralCatalog, neuralDownloadStates) {
+        neuralCatalog.count { neuralDownloadStates[it.id] is NeuralDownloadState.Downloaded }
+    }
+    val totalCatalogVoices = remember(neuralCatalog) {
+        neuralCatalog.sumOf { it.expectedSpeakers }
+    }
+    val totalDownloadedVoices = remember(neuralCatalog, neuralDownloadStates) {
+        neuralCatalog.sumOf { spec ->
+            val st = neuralDownloadStates[spec.id] as? NeuralDownloadState.Downloaded
+            st?.speakerCount ?: 0
         }
     }
 
     val filteredDeviceVoices = remember(offlineVoices, filter) {
         when (filter) {
-            VoiceAccentFilter.ALL -> offlineVoices
+            VoiceAccentFilter.ALL, VoiceAccentFilter.MULTI_SPEAKER -> offlineVoices
             VoiceAccentFilter.AMERICAN -> offlineVoices.filter { it.accentTag == "US" }
             VoiceAccentFilter.BRITISH -> offlineVoices.filter { it.accentTag == "UK" }
             VoiceAccentFilter.MALE -> offlineVoices.filter { it.isMaleHint }
         }
+    }
+    val deviceOfflineReadyCount = remember(offlineVoices) {
+        offlineVoices.count { it.isOfflineReady }
     }
 
     ModalBottomSheet(
@@ -164,9 +212,9 @@ fun VoiceStudioSheet(
                         style = MaterialTheme.typography.headlineSmall
                     )
                     Text(
-                        text = engineLabel,
+                        text = "Active Engine: $engineLabel",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -207,7 +255,7 @@ fun VoiceStudioSheet(
                 }
             }
 
-            // Mode Switcher: Device-Preferred TTS Reader vs Downloadable Realistic Neural Voices
+            // Mode Switcher: Device-Preferred TTS Reader vs Downloadable Neural Voices
             item {
                 SingleChoiceSegmentedButtonRow(
                     modifier = Modifier
@@ -244,6 +292,7 @@ fun VoiceStudioSheet(
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val filters = listOf(
                         VoiceAccentFilter.ALL to "All",
+                        VoiceAccentFilter.MULTI_SPEAKER to "Multi-Voice Packs",
                         VoiceAccentFilter.AMERICAN to "American (US)",
                         VoiceAccentFilter.BRITISH to "British (UK)",
                         VoiceAccentFilter.MALE to "Male Voices"
@@ -259,6 +308,7 @@ fun VoiceStudioSheet(
             }
 
             if (activeTab == TtsBackendMode.NEURAL_MODEL) {
+                // Summary Inventory Card: Downloaded vs Total Packs & Voices
                 item {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -277,13 +327,17 @@ fun VoiceStudioSheet(
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary
                             )
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "Online Voice Downloader",
+                                    text = "$totalDownloadedPacks / ${neuralCatalog.size} Packs Downloaded • $totalDownloadedVoices / $totalCatalogVoices Voices Ready",
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = "Download realistic US & UK neural voices once. After downloading, they speak completely offline.",
+                                    text = if (totalDownloadedPacks > 0) {
+                                        "Tap your downloaded Kitten TTS Nano pack to pick Otis, Jasper, Leo, Bella, or any voice line by line."
+                                    } else {
+                                        "Download lightweight Kitten TTS Nano (~25–30 MB) once to unlock fast offline speech."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -292,24 +346,76 @@ fun VoiceStudioSheet(
                     }
                 }
 
-                items(filteredNeuralModels, key = { it.id }) { spec ->
-                    val downloadState = neuralDownloadStates[spec.id] ?: NeuralDownloadState.NotDownloaded
-                    val isSelected = preferences.ttsBackendMode == TtsBackendMode.NEURAL_MODEL &&
-                        preferences.selectedNeuralVoiceId == spec.id &&
-                        downloadState is NeuralDownloadState.Downloaded
-                    NeuralVoiceModelCard(
-                        spec = spec,
-                        downloadState = downloadState,
-                        isSelected = isSelected,
-                        onSelect = { onSelectNeuralVoice(spec) },
-                        onPreview = { onPreviewNeuralVoice(spec) },
-                        onDownload = { onDownloadNeuralVoice(spec) },
-                        onCancelDownload = { onCancelNeuralDownload(spec.id) },
-                        onDelete = { onDeleteNeuralVoice(spec.id) }
+                // Neural Engine Boost (CPU loading strength & hardware accelerator)
+                item {
+                    NeuralEngineBoostCard(
+                        computeMode = preferences.neuralComputeMode,
+                        accelProvider = preferences.neuralAccelProvider,
+                        boostReport = boostReport,
+                        onSelectComputeMode = onSelectNeuralComputeMode,
+                        onSelectAccelProvider = onSelectNeuralAccelProvider
                     )
                 }
+
+                // DEDICATED DOWNLOADED SECTION WITH LINE-BY-LINE VOICES FROM FILE
+                if (downloadedNeuralModels.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = "DOWNLOADED ON DEVICE (${downloadedNeuralModels.size} / ${filteredNeuralModels.size} PACKS • $totalDownloadedVoices VOICES READY)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    items(downloadedNeuralModels, key = { "dl_${it.id}" }) { spec ->
+                        val downloadState = neuralDownloadStates[spec.id] as? NeuralDownloadState.Downloaded
+                        val isPackSelected = preferences.ttsBackendMode == TtsBackendMode.NEURAL_MODEL &&
+                            preferences.selectedNeuralVoiceId == spec.id
+                        val isExpanded = expandedModelId == spec.id
+
+                        DownloadedNeuralModelCard(
+                            spec = spec,
+                            downloadState = downloadState ?: NeuralDownloadState.Downloaded(0L, spec.expectedSpeakers),
+                            isPackSelected = isPackSelected,
+                            selectedSpeakerId = if (isPackSelected) preferences.selectedNeuralSpeakerId else -1,
+                            isExpanded = isExpanded,
+                            onToggleExpand = {
+                                expandedModelId = if (isExpanded) "" else spec.id
+                            },
+                            onSelectSpeaker = { sid ->
+                                expandedModelId = spec.id
+                                onSelectNeuralVoice(spec, sid)
+                            },
+                            onPreviewSpeaker = { sid ->
+                                onPreviewNeuralVoice(spec, sid)
+                            },
+                            onRepair = { onRepairNeuralVoice(spec) },
+                            onDelete = { onDeleteNeuralVoice(spec.id) }
+                        )
+                    }
+                }
+
+                if (onlineNeuralModels.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = "ONLINE VOICE PACKS (${onlineNeuralModels.size} AVAILABLE • ${onlineNeuralModels.sumOf { it.expectedSpeakers }} VOICES)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    items(onlineNeuralModels, key = { "online_${it.id}" }) { spec ->
+                        val downloadState = neuralDownloadStates[spec.id] ?: NeuralDownloadState.NotDownloaded
+                        OnlineNeuralModelCard(
+                            spec = spec,
+                            downloadState = downloadState,
+                            onDownload = { onDownloadNeuralVoice(spec) },
+                            onCancelDownload = { onCancelNeuralDownload(spec.id) }
+                        )
+                    }
+                }
             } else {
-                // DEVICE-PREFERRED TTS ENGINE SECTION
+                // DEVICE-PREFERRED / DEFAULT TTS ENGINE SECTION
                 item {
                     Text(
                         text = "PREFERRED DEVICE TTS ENGINE",
@@ -395,7 +501,7 @@ fun VoiceStudioSheet(
                 item {
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "INSTALLED ENGINE VOICES (${filteredDeviceVoices.size})",
+                        text = "ENGINE VOICES ($deviceOfflineReadyCount Downloaded / ${offlineVoices.size} Total • Showing ${filteredDeviceVoices.size})",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -406,7 +512,8 @@ fun VoiceStudioSheet(
                         preferences.selectedRawVoiceName.isBlank()
                     DeviceVoiceCard(
                         title = "Engine Default Voice",
-                        subtitle = "Natural system-preferred US/UK voice",
+                        subtitle = "Natural system-preferred voice",
+                        statusTag = "Default",
                         isSelected = isDefaultVoiceSelected,
                         onSelect = onSelectDefaultDeviceVoice,
                         onPreview = { onPreviewDeviceVoice(null) }
@@ -463,9 +570,11 @@ fun VoiceStudioSheet(
                     items(filteredDeviceVoices, key = { it.voiceName }) { voice ->
                         val isSelected = preferences.ttsBackendMode == TtsBackendMode.DEVICE_PREFERRED &&
                             preferences.selectedRawVoiceName == voice.voiceName
+                        val dlStatus = if (voice.isOfflineReady) "Downloaded" else "Online Only"
                         DeviceVoiceCard(
                             title = voice.displayLabel,
                             subtitle = "${voice.localeTag} • ${voice.qualityLabel}",
+                            statusTag = dlStatus,
                             isSelected = isSelected,
                             onSelect = { onSelectRawVoice(voice) },
                             onPreview = { onPreviewDeviceVoice(voice) }
@@ -762,6 +871,548 @@ fun VoiceStudioSheet(
 }
 
 @Composable
+private fun NeuralEngineBoostCard(
+    computeMode: NeuralComputeMode,
+    accelProvider: NeuralAccelProvider,
+    boostReport: String,
+    onSelectComputeMode: (NeuralComputeMode) -> Unit,
+    onSelectAccelProvider: (NeuralAccelProvider) -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("neural_engine_boost_card"),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Speed,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.neural_engine_boost),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    if (boostReport.isNotBlank()) {
+                        Text(
+                            text = boostReport,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = stringResource(R.string.cpu_strength_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("boost_cpu_selector")
+                ) {
+                    val modes = listOf(
+                        NeuralComputeMode.BALANCED to "Balanced",
+                        NeuralComputeMode.FAST to "Fast",
+                        NeuralComputeMode.TURBO to "Turbo"
+                    )
+                    modes.forEachIndexed { idx, (mode, label) ->
+                        SegmentedButton(
+                            selected = computeMode == mode,
+                            onClick = { onSelectComputeMode(mode) },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
+                            modifier = Modifier.testTag("boost_cpu_${mode.name.lowercase(Locale.US)}")
+                        ) {
+                            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = stringResource(R.string.hardware_accel_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("boost_accel_selector")
+                ) {
+                    val providers = listOf(
+                        NeuralAccelProvider.CPU to "CPU",
+                        NeuralAccelProvider.XNNPACK to "CPU Boost",
+                        NeuralAccelProvider.NNAPI_GPU to "NNAPI GPU"
+                    )
+                    providers.forEachIndexed { idx, (prov, label) ->
+                        SegmentedButton(
+                            selected = accelProvider == prov,
+                            onClick = { onSelectAccelProvider(prov) },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = providers.size),
+                            modifier = Modifier.testTag("boost_accel_${prov.name.lowercase(Locale.US)}")
+                        ) {
+                            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                Text(
+                    text = stringResource(R.string.boost_hint_copy),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadedNeuralModelCard(
+    spec: NeuralVoiceModelSpec,
+    downloadState: NeuralDownloadState.Downloaded,
+    isPackSelected: Boolean,
+    selectedSpeakerId: Int,
+    isExpanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onSelectSpeaker: (Int) -> Unit,
+    onPreviewSpeaker: (Int) -> Unit,
+    onRepair: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val totalSpeakers = downloadState.speakerCount.coerceAtLeast(1)
+    val sizeMb = downloadState.sizeBytes / (1024f * 1024f)
+    val defaultSid = if (isPackSelected) selectedSpeakerId.coerceIn(0, totalSpeakers - 1) else 0
+
+    // Keep line-by-line speaker browsing snappy even for 109 or 904 voice models
+    val pageSize = 25
+    val totalPages = (totalSpeakers + pageSize - 1) / pageSize
+    var pageIdx by remember(spec.id, selectedSpeakerId) {
+        mutableIntStateOf((defaultSid / pageSize).coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable {
+                if (totalSpeakers == 1 || !isPackSelected) {
+                    onSelectSpeaker(0)
+                } else {
+                    onToggleExpand()
+                }
+            }
+            .testTag("downloaded_neural_${spec.id}"),
+        shape = RoundedCornerShape(16.dp),
+        color = if (isPackSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        border = BorderStroke(
+            width = if (isPackSelected) 1.5.dp else 1.dp,
+            color = if (isPackSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isPackSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = spec.accentTag,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isPackSelected) MaterialTheme.colorScheme.onPrimary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = spec.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (isPackSelected) {
+                            Icon(
+                                imageVector = Icons.Filled.CheckCircle,
+                                contentDescription = "Active voice pack",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "Downloaded %d / %d voices from file • %.1f MB",
+                            totalSpeakers,
+                            totalSpeakers,
+                            sizeMb
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (totalSpeakers > 1) {
+                    IconButton(
+                        onClick = onToggleExpand,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(
+                            imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = if (isExpanded) "Collapse voices" else "Expand all $totalSpeakers voices"
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = { onPreviewSpeaker(0) },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "Preview ${spec.displayName}",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onRepair,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("repair_neural_${spec.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = "Re-download & repair ${spec.displayName}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("delete_neural_${spec.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DeleteOutline,
+                        contentDescription = stringResource(R.string.delete_voice),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (totalSpeakers > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val activeTag = if (isPackSelected) {
+                        val name = downloadState.speakerNames.getOrNull(defaultSid)
+                        if (name != null) "Active: Voice ${defaultSid + 1} ($name)" else "Active: Voice ${defaultSid + 1} of $totalSpeakers"
+                    } else {
+                        "Tap to expand & use any of $totalSpeakers voices"
+                    }
+                    Text(
+                        text = activeTag,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (!isExpanded) {
+                        FilledTonalButton(
+                            onClick = onToggleExpand,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("All $totalSpeakers Voices")
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = isExpanded && totalSpeakers > 1) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+
+                    if (totalPages > 1) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(totalPages) { p ->
+                                val startNum = p * pageSize + 1
+                                val endNum = minOf((p + 1) * pageSize, totalSpeakers)
+                                FilterChip(
+                                    selected = pageIdx == p,
+                                    onClick = { pageIdx = p },
+                                    label = { Text("$startNum–$endNum") }
+                                )
+                            }
+                        }
+                    }
+
+                    val rangeStart = pageIdx * pageSize
+                    val rangeEnd = minOf(rangeStart + pageSize, totalSpeakers)
+                    for (sid in rangeStart until rangeEnd) {
+                        val isVoiceActive = isPackSelected && selectedSpeakerId == sid
+                        val discoveredName = downloadState.speakerNames.getOrNull(sid)
+                        val lineTitle = if (!discoveredName.isNullOrBlank()) {
+                            "Voice ${sid + 1} • $discoveredName"
+                        } else {
+                            "Voice ${sid + 1} of $totalSpeakers"
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelectSpeaker(sid) }
+                                .testTag("neural_speaker_${spec.id}_$sid"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isVoiceActive) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                            },
+                            border = BorderStroke(
+                                width = if (isVoiceActive) 1.2.dp else 0.75.dp,
+                                color = if (isVoiceActive) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                                }
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.GraphicEq,
+                                    contentDescription = null,
+                                    tint = if (isVoiceActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = lineTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isVoiceActive) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (isVoiceActive) {
+                                        Text(
+                                            text = "Active Voice",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onPreviewSpeaker(sid) },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PlayArrow,
+                                        contentDescription = "Preview $lineTitle",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnlineNeuralModelCard(
+    spec: NeuralVoiceModelSpec,
+    downloadState: NeuralDownloadState,
+    onDownload: () -> Unit,
+    onCancelDownload: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .testTag("neural_voice_${spec.id}"),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = spec.accentTag,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = spec.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${spec.subtitle} • ${spec.expectedSpeakers} ${if (spec.expectedSpeakers == 1) "voice" else "voices"} • ${spec.approxSizeMb} MB",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                when (downloadState) {
+                    is NeuralDownloadState.Downloading,
+                    is NeuralDownloadState.Extracting -> {
+                        IconButton(
+                            onClick = onCancelDownload,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.cancel_download),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    is NeuralDownloadState.NotDownloaded,
+                    is NeuralDownloadState.Error,
+                    is NeuralDownloadState.Downloaded -> {
+                        FilledTonalButton(
+                            onClick = onDownload,
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(text = stringResource(R.string.download_voice))
+                        }
+                    }
+                }
+            }
+
+            when (downloadState) {
+                is NeuralDownloadState.Downloading -> {
+                    val readMb = downloadState.bytesRead / (1024f * 1024f)
+                    val totalMb = downloadState.totalBytes / (1024f * 1024f)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(
+                            progress = { downloadState.progress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = String.format(Locale.US, "Downloading %.1f / %.1f MB…", readMb, totalMb),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                is NeuralDownloadState.Extracting -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = "Unpacking neural voice file & checking voices inside…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                is NeuralDownloadState.Error -> {
+                    Text(
+                        text = downloadState.message,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                else -> Unit
+            }
+        }
+    }
+}
+
+@Composable
 private fun LineEditorPreviewCard(
     style: LinerVisualStyle,
     tone: LinerTone,
@@ -858,203 +1509,6 @@ private fun LineEditorPreviewCard(
 }
 
 @Composable
-private fun NeuralVoiceModelCard(
-    spec: NeuralVoiceModelSpec,
-    downloadState: NeuralDownloadState,
-    isSelected: Boolean,
-    onSelect: () -> Unit,
-    onPreview: () -> Unit,
-    onDownload: () -> Unit,
-    onCancelDownload: () -> Unit,
-    onDelete: () -> Unit
-) {
-    val isReady = downloadState is NeuralDownloadState.Downloaded
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(enabled = isReady, onClick = onSelect)
-            .testTag("neural_voice_${spec.id}"),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isSelected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainer
-        },
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isSelected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.surfaceVariant
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = spec.accentTag,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary
-                        else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = spec.displayName,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Filled.CheckCircle,
-                                contentDescription = "Selected neural voice",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                    Text(
-                        text = "${spec.subtitle} • ${spec.approxSizeMb} MB",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                when (downloadState) {
-                    is NeuralDownloadState.Downloaded -> {
-                        IconButton(
-                            onClick = onPreview,
-                            modifier = Modifier.minimumInteractiveComponentSize()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.PlayArrow,
-                                contentDescription = "Preview ${spec.displayName}",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        IconButton(
-                            onClick = onDelete,
-                            modifier = Modifier.minimumInteractiveComponentSize()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.DeleteOutline,
-                                contentDescription = stringResource(R.string.delete_voice),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    is NeuralDownloadState.Downloading,
-                    is NeuralDownloadState.Extracting -> {
-                        IconButton(
-                            onClick = onCancelDownload,
-                            modifier = Modifier.minimumInteractiveComponentSize()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = stringResource(R.string.cancel_download),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    is NeuralDownloadState.NotDownloaded,
-                    is NeuralDownloadState.Error -> {
-                        FilledTonalButton(
-                            onClick = onDownload,
-                            modifier = Modifier.minimumInteractiveComponentSize(),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Download,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = stringResource(R.string.download_voice))
-                        }
-                    }
-                }
-            }
-
-            when (downloadState) {
-                is NeuralDownloadState.Downloading -> {
-                    val readMb = downloadState.bytesRead / (1024f * 1024f)
-                    val totalMb = downloadState.totalBytes / (1024f * 1024f)
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        LinearProgressIndicator(
-                            progress = { downloadState.progress },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            text = String.format(Locale.US, "Downloading %.1f / %.1f MB…", readMb, totalMb),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-
-                is NeuralDownloadState.Extracting -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text(
-                            text = "Unpacking neural voice files for offline playback…",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-
-                is NeuralDownloadState.Error -> {
-                    Text(
-                        text = downloadState.message,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-
-                is NeuralDownloadState.Downloaded -> {
-                    val sizeMb = downloadState.sizeBytes / (1024f * 1024f)
-                    Text(
-                        text = String.format(Locale.US, "Saved on device • %.1f MB • Tap card to select", sizeMb),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-
-                NeuralDownloadState.NotDownloaded -> Unit
-            }
-        }
-    }
-}
-
-@Composable
 private fun EngineOptionCard(
     title: String,
     subtitle: String,
@@ -1114,6 +1568,7 @@ private fun EngineOptionCard(
 private fun DeviceVoiceCard(
     title: String,
     subtitle: String,
+    statusTag: String,
     isSelected: Boolean,
     onSelect: () -> Unit,
     onPreview: () -> Unit
@@ -1152,9 +1607,11 @@ private fun DeviceVoiceCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = subtitle,
+                    text = "$subtitle • $statusTag",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             IconButton(

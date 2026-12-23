@@ -11,8 +11,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -53,9 +51,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Spa
@@ -83,7 +79,6 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -107,10 +102,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
-import com.example.audio.BackgroundAudioSummary
 import com.example.data.model.AppThemeMode
 import com.example.data.model.DevicePdfFile
 import com.example.data.model.PdfDocumentEntity
+import com.example.ui.components.BackgroundAudioMiniBar
 import com.example.ui.reader.AmbientSoundSheet
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -118,7 +113,9 @@ import com.example.ui.reader.AmbientSoundSheet
 fun LibraryScreen(
     viewModel: LibraryViewModel,
     onOpenDocument: (String) -> Unit,
-    onRequestThemeChange: (AppThemeMode) -> Unit = {}
+    onRequestThemeChange: (AppThemeMode) -> Unit = {},
+    showInternalMiniBar: Boolean = true,
+    extraBottomContentPadding: androidx.compose.ui.unit.Dp = 0.dp
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -255,22 +252,29 @@ fun LibraryScreen(
             )
         },
         bottomBar = {
-            AnimatedVisibility(visible = state.audioSummary.showMiniPlayer) {
-                BackgroundAudioMiniBar(
-                    summary = state.audioSummary,
-                    onTogglePlayPause = {
-                        ensureNotificationPermission()
-                        viewModel.toggleBackgroundPlayback()
-                    },
-                    onOpenAmbient = { viewModel.openAmbientSheet(true) },
-                    onStopAll = { viewModel.stopAllBackgroundAudio() },
-                    onOpenDocument = {
-                        val docId = state.audioSummary.documentId
-                        if (docId.isNotBlank()) {
-                            onOpenDocument(docId)
+            AnimatedVisibility(visible = showInternalMiniBar && state.audioSummary.showMiniPlayer) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(bottom = 4.dp)
+                ) {
+                    BackgroundAudioMiniBar(
+                        summary = state.audioSummary,
+                        onTogglePlayPause = {
+                            ensureNotificationPermission()
+                            viewModel.toggleBackgroundPlayback()
+                        },
+                        onOpenAmbient = { viewModel.openAmbientSheet(true) },
+                        onStopAll = { viewModel.stopAllBackgroundAudio() },
+                        onOpenDocument = {
+                            val docId = state.audioSummary.documentId
+                            if (docId.isNotBlank()) {
+                                onOpenDocument(docId)
+                            }
                         }
-                    }
-                )
+                    )
+                }
             }
         },
         floatingActionButton = {
@@ -287,8 +291,13 @@ fun LibraryScreen(
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier
                     .then(
-                        if (!state.audioSummary.showMiniPlayer) Modifier.navigationBarsPadding() else Modifier
+                        if (showInternalMiniBar && !state.audioSummary.showMiniPlayer) {
+                            Modifier.navigationBarsPadding()
+                        } else {
+                            Modifier
+                        }
                     )
+                    .padding(bottom = extraBottomContentPadding)
                     .testTag("open_pdf_fab")
             )
         }
@@ -299,30 +308,27 @@ fun LibraryScreen(
         val bottomInset = innerPadding.calculateBottomPadding()
         val startInset = innerPadding.calculateStartPadding(layoutDirection)
         val endInset = innerPadding.calculateEndPadding(layoutDirection)
-        val fadeDistancePx = with(density) { 28.dp.toPx() }
-        val targetTopFade by remember(fadeDistancePx) {
-            derivedStateOf {
-                if (gridState.firstVisibleItemIndex > 0) {
-                    1f
-                } else {
-                    (gridState.firstVisibleItemScrollOffset / fadeDistancePx).coerceIn(0f, 1f)
-                }
-            }
+        val fadeDistancePx = with(density) { 48.dp.toPx() }
+        val bgColor = MaterialTheme.colorScheme.background
+        val topFadeBrush = remember(bgColor) {
+            Brush.verticalGradient(
+                colorStops = arrayOf(
+                    0.0f to bgColor,
+                    0.25f to bgColor.copy(alpha = 0.78f),
+                    0.55f to bgColor.copy(alpha = 0.36f),
+                    0.82f to bgColor.copy(alpha = 0.10f),
+                    1.0f to Color.Transparent
+                )
+            )
         }
-        val topFadeAlpha by animateFloatAsState(
-            targetValue = targetTopFade,
-            animationSpec = tween(durationMillis = 150),
-            label = "library_top_scroll_fade"
-        )
 
         BoxWithConstraints(
             modifier = Modifier.fillMaxSize()
         ) {
             val columns = if (maxWidth >= 680.dp) 2 else 1
-            val continueDoc = state.continueReadingDoc
-            val docs = state.filteredDocuments
-            val devicePdfs = state.filteredDevicePdfs
-            val bgColor = MaterialTheme.colorScheme.background
+            val continueDoc = remember(state.documents) { state.continueReadingDoc }
+            val docs = remember(state.documents, state.searchQuery) { state.filteredDocuments }
+            val devicePdfs = remember(state.devicePdfs, state.searchQuery) { state.filteredDevicePdfs }
 
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -338,7 +344,7 @@ fun LibraryScreen(
                         start = 20.dp + startInset,
                         end = 20.dp + endInset,
                         top = topInset + 8.dp,
-                        bottom = bottomInset + 104.dp
+                        bottom = bottomInset + extraBottomContentPadding + 108.dp
                     ),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -456,21 +462,37 @@ fun LibraryScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = topInset)
-                        .height(44.dp)
+                        .height(28.dp)
                         .align(Alignment.TopCenter)
-                        .graphicsLayer { alpha = topFadeAlpha }
-                        .background(
-                            Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.0f to bgColor,
-                                    0.22f to bgColor.copy(alpha = 0.90f),
-                                    0.55f to bgColor.copy(alpha = 0.52f),
-                                    0.82f to bgColor.copy(alpha = 0.16f),
-                                    1.0f to Color.Transparent
-                                )
+                        .graphicsLayer {
+                            alpha = if (gridState.firstVisibleItemIndex > 0) {
+                                1f
+                            } else {
+                                (gridState.firstVisibleItemScrollOffset / fadeDistancePx).coerceIn(0f, 1f)
+                            }
+                        }
+                        .background(topFadeBrush)
+                )
+
+                if (showInternalMiniBar && !state.audioSummary.showMiniPlayer) {
+                    val bottomNavBrush = remember(bgColor) {
+                        Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Transparent,
+                                0.45f to bgColor.copy(alpha = 0.78f),
+                                1.0f to bgColor
                             )
                         )
-                )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .height(24.dp)
+                            .background(bottomNavBrush)
+                    )
+                }
             }
         }
     }
@@ -488,144 +510,6 @@ fun LibraryScreen(
             onDismissError = viewModel::clearAmbientError,
             onDismiss = { viewModel.openAmbientSheet(false) }
         )
-    }
-}
-
-@Composable
-private fun BackgroundAudioMiniBar(
-    summary: BackgroundAudioSummary,
-    onTogglePlayPause: () -> Unit,
-    onOpenAmbient: () -> Unit,
-    onStopAll: () -> Unit,
-    onOpenDocument: () -> Unit
-) {
-    val isActivelyPlaying = summary.isTtsPlaying || summary.isAmbientPlaying
-    val titleText = when {
-        summary.isTtsPlaying || summary.isTtsPaused ->
-            summary.documentTitle.ifBlank { stringResource(R.string.background_playback_active) }
-        summary.activeAmbientTitle.isNotBlank() -> summary.activeAmbientTitle
-        else -> stringResource(R.string.background_playback_active)
-    }
-    val subtitleText = buildString {
-        if (summary.isTtsPlaying) {
-            append("Listening")
-        } else if (summary.isTtsPaused) {
-            append("Paused")
-        }
-        if (summary.activeAmbientTitle.isNotBlank() && (summary.isTtsPlaying || summary.isTtsPaused)) {
-            append(" • ")
-            append(summary.activeAmbientTitle)
-        } else if (summary.isAmbientLoading) {
-            append("Caching public audio loop…")
-        } else if (summary.isAmbientPlaying) {
-            append("Ambient loop active")
-        } else if (summary.activeAmbientTitle.isNotBlank()) {
-            append("Ambient paused")
-        }
-    }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(enabled = summary.documentId.isNotBlank(), onClick = onOpenDocument)
-            .testTag("background_audio_mini_bar"),
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-        shadowElevation = 6.dp
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (summary.isTtsPlaying || summary.isTtsPaused) {
-                        Icons.Filled.Headphones
-                    } else {
-                        Icons.Filled.Spa
-                    },
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = titleText,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = subtitleText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            IconButton(
-                onClick = onOpenAmbient,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("mini_bar_ambient_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Spa,
-                    contentDescription = stringResource(R.string.ambient_sounds),
-                    tint = if (summary.isAmbientPlaying) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
-            }
-
-            IconButton(
-                onClick = onTogglePlayPause,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("mini_bar_play_pause_button")
-            ) {
-                Icon(
-                    imageVector = if (isActivelyPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = if (isActivelyPlaying) {
-                        stringResource(R.string.pause_narration)
-                    } else {
-                        stringResource(R.string.play_narration)
-                    },
-                    tint = MaterialTheme.colorScheme.primary
-                )
-            }
-
-            IconButton(
-                onClick = onStopAll,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("mini_bar_stop_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = stringResource(R.string.stop_all_audio),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
     }
 }
 

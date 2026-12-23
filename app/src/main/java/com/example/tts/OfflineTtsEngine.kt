@@ -3,28 +3,35 @@ package com.example.tts
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import com.example.data.model.DeviceOfflineVoice
 import com.example.data.model.DeviceTtsEngineInfo
+import com.example.data.model.NeuralAccelProvider
+import com.example.data.model.NeuralComputeMode
 import com.example.data.model.NeuralDownloadState
 import com.example.data.model.PdfLine
 import com.example.data.model.TtsBackendMode
+import com.k2fsa.sherpa.onnx.OfflineTts
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +39,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 enum class TtsPlaybackState {
     IDLE,
@@ -55,6 +65,7 @@ data class TtsUiState(
     val activeCharEnd: Int = 0,
     val hasWordRangeTracking: Boolean = false,
     val offlineVoices: List<DeviceOfflineVoice> = emptyList(),
+    val boostReport: String = "",
     val errorMessage: String? = null
 )
 
@@ -116,21 +127,35 @@ class OfflineTtsEngine(private val context: Context) {
     private var currentPreferredEnginePkg: String = ""
     private var currentRawVoiceName: String = ""
     private var currentNeuralVoiceId: String = ""
+    private var currentNeuralSpeakerId: Int = 0
+    private var currentComputeMode: NeuralComputeMode = NeuralComputeMode.FAST
+    private var currentAccelProvider: NeuralAccelProvider = NeuralAccelProvider.CPU
     private var currentRate: Float = 1.0f
     private var currentPitch: Float = 1.0f
     private var currentPhraseMode: Boolean = true
     private var currentTimingSyncMultiplier: Float = 1.0f
 
+    private val ttsSynthMutex = Mutex()
+    private var neuralWarmupJob: Job? = null
     private var neuralPlaybackJob: Job? = null
     private var neuralPreviewJob: Job? = null
-    @Volatile
+    private val neuralTrackLock = Any()
+    private val neuralTrackSeq = AtomicLong(0L)
     private var activeAudioTrack: AudioTrack? = null
+    private var activeFocusRequest: AudioFocusRequest? = null
+    private val audioManager: AudioManager? =
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    private val _state = MutableStateFlow(TtsUiState())
+    private val _state = MutableStateFlow(TtsUiState(boostReport = neuralVoiceManager.activeBackendReport.value))
     val state: StateFlow<TtsUiState> = _state.asStateFlow()
 
     init {
         initDeviceTts(enginePackage = "")
+        scope.launch {
+            neuralVoiceManager.activeBackendReport.collect { report ->
+                _state.update { it.copy(boostReport = report) }
+            }
+        }
     }
 
     private fun initDeviceTts(enginePackage: String) {
@@ -523,11 +548,36 @@ class OfflineTtsEngine(private val context: Context) {
         return lang == "en" || lang == "eng" || tag.startsWith("en-") || tag.startsWith("en_") || tag == "en"
     }
 
+    private fun resolveEffectiveNeuralVoiceId(): String {
+        if (currentNeuralVoiceId.isNotBlank() && neuralVoiceManager.isDownloaded(currentNeuralVoiceId)) {
+            return currentNeuralVoiceId
+        }
+        val firstDownloaded = NeuralVoiceCatalog.models.firstOrNull {
+            neuralVoiceManager.isDownloaded(it.id)
+        }?.id
+        return firstDownloaded ?: currentNeuralVoiceId
+    }
+
     private fun refreshEngineReadiness() {
+        val effectiveNeuralId = resolveEffectiveNeuralVoiceId()
         val label = when (currentBackendMode) {
             TtsBackendMode.NEURAL_MODEL -> {
-                val spec = NeuralVoiceCatalog.findById(currentNeuralVoiceId)
-                if (spec != null) "Neural Offline • ${spec.displayName}" else "Neural Offline Voice"
+                val spec = NeuralVoiceCatalog.findById(effectiveNeuralId)
+                if (spec != null) {
+                    val downloadState = neuralDownloadStates.value[spec.id] as? NeuralDownloadState.Downloaded
+                    val totalSpeakers = downloadState?.speakerCount ?: spec.expectedSpeakers
+                    if (totalSpeakers > 1) {
+                        val safeSid = currentNeuralSpeakerId.coerceIn(0, totalSpeakers - 1)
+                        val speakerLabel = downloadState?.speakerNames?.getOrNull(safeSid)
+                            ?.let { "Voice ${safeSid + 1} ($it)" }
+                            ?: "Voice ${safeSid + 1}/$totalSpeakers"
+                        "Neural • ${spec.displayName} • $speakerLabel"
+                    } else {
+                        "Neural Offline • ${spec.displayName}"
+                    }
+                } else {
+                    "Neural Offline Voice"
+                }
             }
             TtsBackendMode.DEVICE_PREFERRED -> {
                 val engines = _state.value.availableEngines
@@ -538,7 +588,7 @@ class OfflineTtsEngine(private val context: Context) {
         }
         val ready = when (currentBackendMode) {
             TtsBackendMode.DEVICE_PREFERRED -> tts != null
-            TtsBackendMode.NEURAL_MODEL -> neuralVoiceManager.isDownloaded(currentNeuralVoiceId) || tts != null
+            TtsBackendMode.NEURAL_MODEL -> neuralVoiceManager.isDownloaded(effectiveNeuralId) || tts != null
         }
         _state.update {
             it.copy(
@@ -554,14 +604,19 @@ class OfflineTtsEngine(private val context: Context) {
         preferredEnginePackage: String,
         rawVoiceName: String,
         neuralVoiceId: String,
+        neuralSpeakerId: Int = 0,
         rate: Float,
         pitch: Float,
         phraseModeEnabled: Boolean = true,
-        timingSyncMultiplier: Float = 1.0f
+        timingSyncMultiplier: Float = 1.0f,
+        computeMode: NeuralComputeMode = NeuralComputeMode.FAST,
+        accelProvider: NeuralAccelProvider = NeuralAccelProvider.CPU
     ) {
         val engineChanged = preferredEnginePackage != (initializedEnginePackage ?: "")
         val modeChanged = backendMode != currentBackendMode
         val neuralChanged = neuralVoiceId != currentNeuralVoiceId
+        val speakerChanged = neuralSpeakerId.coerceAtLeast(0) != currentNeuralSpeakerId
+        val boostChanged = computeMode != currentComputeMode || accelProvider != currentAccelProvider
         val voiceChanged = rawVoiceName != currentRawVoiceName
         val phraseChanged = phraseModeEnabled != currentPhraseMode
         val clampedRate = rate.coerceIn(0.50f, 2.00f)
@@ -572,10 +627,15 @@ class OfflineTtsEngine(private val context: Context) {
         currentPreferredEnginePkg = preferredEnginePackage
         currentRawVoiceName = rawVoiceName
         currentNeuralVoiceId = neuralVoiceId
+        currentNeuralSpeakerId = neuralSpeakerId.coerceAtLeast(0)
+        currentComputeMode = computeMode
+        currentAccelProvider = accelProvider
         currentRate = clampedRate
         currentPitch = clampedPitch
         currentPhraseMode = phraseModeEnabled
         currentTimingSyncMultiplier = timingSyncMultiplier.coerceIn(0.70f, 1.40f)
+
+        neuralVoiceManager.updateBoostConfig(computeMode, accelProvider)
 
         if (engineChanged) {
             initDeviceTts(preferredEnginePackage)
@@ -584,7 +644,7 @@ class OfflineTtsEngine(private val context: Context) {
         }
         refreshEngineReadiness()
 
-        if ((modeChanged || neuralChanged || voiceChanged || engineChanged || phraseChanged) &&
+        if ((modeChanged || neuralChanged || speakerChanged || boostChanged || voiceChanged || engineChanged || phraseChanged) &&
             _state.value.playbackState == TtsPlaybackState.PLAYING
         ) {
             val page = _state.value.activePageIndex
@@ -593,6 +653,19 @@ class OfflineTtsEngine(private val context: Context) {
             if (provider != null) {
                 startReading(page, line, totalPagesCount, provider, onPageCompletedCallback, onLineChangedCallback)
             }
+        } else if (backendMode == TtsBackendMode.NEURAL_MODEL &&
+            (modeChanged || neuralChanged || boostChanged) &&
+            neuralVoiceManager.isDownloaded(neuralVoiceId)
+        ) {
+            warmUpNeuralModel(neuralVoiceId)
+        }
+    }
+
+    fun warmUpNeuralModel(modelId: String = currentNeuralVoiceId) {
+        if (modelId.isBlank() || !neuralVoiceManager.isDownloaded(modelId)) return
+        neuralWarmupJob?.cancel()
+        neuralWarmupJob = scope.launch(Dispatchers.Default) {
+            neuralVoiceManager.warmUpModel(modelId)
         }
     }
 
@@ -676,7 +749,51 @@ class OfflineTtsEngine(private val context: Context) {
         }
     }
 
-    fun previewNeuralVoice(modelId: String, rate: Float) {
+    private suspend fun synthesizeNeuralChunk(
+        modelId: String,
+        initialTts: OfflineTts,
+        text: String,
+        sid: Int,
+        speed: Float
+    ): Triple<FloatArray, Int, OfflineTts> {
+        val clampedSpeed = speed.coerceIn(0.50f, 2.00f)
+        val firstPass = withContext(Dispatchers.Default) {
+            ttsSynthMutex.withLock {
+                val maxSpeakers = runCatching { initialTts.numSpeakers() }.getOrDefault(1).coerceAtLeast(1)
+                val safeSid = sid.coerceIn(0, maxSpeakers - 1)
+                initialTts.generate(
+                    text = text,
+                    sid = safeSid,
+                    speed = clampedSpeed
+                )
+            }
+        }
+        if (firstPass.samples.isNotEmpty()) {
+            return Triple(firstPass.samples, firstPass.sampleRate, initialTts)
+        }
+        if (neuralVoiceManager.isUsingNnapi()) {
+            val cpuTts = neuralVoiceManager.reloadOnCpu(modelId).getOrNull()
+            if (cpuTts != null) {
+                val cpuPass = withContext(Dispatchers.Default) {
+                    ttsSynthMutex.withLock {
+                        val maxSpeakers = runCatching { cpuTts.numSpeakers() }.getOrDefault(1).coerceAtLeast(1)
+                        val safeSid = sid.coerceIn(0, maxSpeakers - 1)
+                        cpuTts.generate(
+                            text = text,
+                            sid = safeSid,
+                            speed = clampedSpeed
+                        )
+                    }
+                }
+                if (cpuPass.samples.isNotEmpty()) {
+                    return Triple(cpuPass.samples, cpuPass.sampleRate, cpuTts)
+                }
+            }
+        }
+        return Triple(firstPass.samples, firstPass.sampleRate, initialTts)
+    }
+
+    fun previewNeuralVoice(modelId: String, speakerId: Int = 0, rate: Float) {
         stop()
         _state.update { it.copy(errorMessage = null) }
         val spec = NeuralVoiceCatalog.findById(modelId) ?: return
@@ -684,6 +801,7 @@ class OfflineTtsEngine(private val context: Context) {
             _state.update { it.copy(errorMessage = "Download ${spec.displayName} first to preview it.") }
             return
         }
+        val mySeq = neuralTrackSeq.incrementAndGet()
         neuralPreviewJob?.cancel()
         neuralPreviewJob = scope.launch {
             try {
@@ -695,23 +813,28 @@ class OfflineTtsEngine(private val context: Context) {
                     }
                     return@launch
                 }
-                val audio = offlineTts.generate(
+                if (!isActive || neuralTrackSeq.get() != mySeq) return@launch
+                val (samples, sampleRate, _) = synthesizeNeuralChunk(
+                    modelId = modelId,
+                    initialTts = offlineTts,
                     text = spec.samplePhrase,
-                    sid = 0,
-                    speed = rate.coerceIn(0.50f, 2.00f)
+                    sid = speakerId,
+                    speed = rate
                 )
-                if (audio.samples.isEmpty()) {
+                if (samples.isEmpty()) {
                     _state.update {
                         it.copy(errorMessage = "${spec.displayName} returned empty audio during preview.")
                     }
                     return@launch
                 }
+                if (!isActive || neuralTrackSeq.get() != mySeq) return@launch
                 playAudioSamples(
-                    samples = audio.samples,
-                    sampleRate = audio.sampleRate,
+                    samples = samples,
+                    sampleRate = sampleRate,
                     speechText = spec.samplePhrase,
                     segment = null,
-                    emitWordTiming = false
+                    emitWordTiming = false,
+                    trackSeq = mySeq
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -721,6 +844,59 @@ class OfflineTtsEngine(private val context: Context) {
                         errorMessage = "Could not preview ${spec.displayName}: ${t.message ?: "synthesis error"}."
                     )
                 }
+            }
+        }
+    }
+
+    fun pronounceDictionaryWord(word: String) {
+        val clean = word.trim()
+        if (clean.isBlank()) return
+        if (_state.value.playbackState == TtsPlaybackState.PLAYING) {
+            pause()
+        }
+
+        val activeNeuralId = resolveEffectiveNeuralVoiceId()
+        if (currentBackendMode == TtsBackendMode.NEURAL_MODEL &&
+            neuralVoiceManager.isDownloaded(activeNeuralId)
+        ) {
+            val mySeq = neuralTrackSeq.incrementAndGet()
+            neuralPreviewJob?.cancel()
+            neuralPreviewJob = scope.launch {
+                runCatching {
+                    val offlineTts = neuralVoiceManager.getOrLoadTtsResult(activeNeuralId).getOrNull()
+                        ?: return@launch
+                    val (samples, sampleRate, _) = synthesizeNeuralChunk(
+                        modelId = activeNeuralId,
+                        initialTts = offlineTts,
+                        text = clean,
+                        sid = currentNeuralSpeakerId,
+                        speed = 0.95f
+                    )
+                    if (samples.isNotEmpty() && isActive && neuralTrackSeq.get() == mySeq) {
+                        playAudioSamples(
+                            samples = samples,
+                            sampleRate = sampleRate,
+                            speechText = clean,
+                            segment = null,
+                            emitWordTiming = false,
+                            trackSeq = mySeq
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        val engine = tts
+        if (engine != null && isDeviceTtsInitialized) {
+            applyDeviceVoiceConfiguration()
+            engine.setSpeechRate(0.95f)
+            engine.setPitch(currentPitch)
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "dict_pronounce")
+            }
+            runCatching {
+                engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "dict_pronounce")
             }
         }
     }
@@ -749,8 +925,13 @@ class OfflineTtsEngine(private val context: Context) {
         }
 
         if (currentBackendMode == TtsBackendMode.NEURAL_MODEL) {
-            if (neuralVoiceManager.isDownloaded(currentNeuralVoiceId)) {
-                startNeuralReading(startPos.first, startPos.second)
+            val effectiveModelId = resolveEffectiveNeuralVoiceId()
+            if (effectiveModelId.isNotBlank() && neuralVoiceManager.isDownloaded(effectiveModelId)) {
+                if (effectiveModelId != currentNeuralVoiceId) {
+                    currentNeuralVoiceId = effectiveModelId
+                    refreshEngineReadiness()
+                }
+                startNeuralReading(startPos.first, startPos.second, effectiveModelId)
                 return
             } else {
                 _state.update {
@@ -837,17 +1018,39 @@ class OfflineTtsEngine(private val context: Context) {
         }
     }
 
-    private fun startNeuralReading(startPage: Int, startLine: Int) {
+    private data class PreparedNeuralAudio(
+        val segment: SpeechPhraseSegment,
+        val pcm: ShortArray,
+        val totalVoiceSamples: Int,
+        val sampleRate: Int,
+        val wordTimeline: List<WeightedWord>
+    )
+
+    private fun startNeuralReading(
+        startPage: Int,
+        startLine: Int,
+        modelId: String = resolveEffectiveNeuralVoiceId()
+    ) {
         tts?.stop()
         stopNeuralOnly()
         phraseSyncFallbackJob?.cancel()
         activeSegments.clear()
 
-        val modelId = currentNeuralVoiceId
+        val requestedSpeakerId = currentNeuralSpeakerId
         val newSession = sessionCounter.incrementAndGet()
+        val mySeq = neuralTrackSeq.incrementAndGet()
         activeSessionId = newSession
 
-        val firstLine = currentPagesProvider?.invoke(startPage)?.getOrNull(startLine) ?: return
+        val firstLine = currentPagesProvider?.invoke(startPage)?.getOrNull(startLine) ?: run {
+            _state.update {
+                it.copy(
+                    playbackState = TtsPlaybackState.IDLE,
+                    hasWordRangeTracking = false,
+                    errorMessage = "No readable text line found on this page."
+                )
+            }
+            return
+        }
         val firstWordEnd = findWordBounds(firstLine.speechText).firstOrNull()?.second ?: 0
         _state.update {
             it.copy(
@@ -864,9 +1067,14 @@ class OfflineTtsEngine(private val context: Context) {
         }
 
         neuralPlaybackJob = scope.launch {
-            var lookaheadJob: Deferred<Pair<FloatArray, Int>>? = null
+            val channel = Channel<PreparedNeuralAudio>(capacity = 3)
+            var producerJob: Job? = null
+            var persistentTrack: AudioTrack? = null
+            var persistentSampleRate = 0
+            var cumulativeFramesWritten = 0L
+
             try {
-                val offlineTts = neuralVoiceManager.getOrLoadTtsResult(modelId).getOrElse { err ->
+                val initialTts = neuralVoiceManager.getOrLoadTtsResult(modelId).getOrElse { err ->
                     _state.update {
                         it.copy(
                             playbackState = TtsPlaybackState.IDLE,
@@ -877,28 +1085,101 @@ class OfflineTtsEngine(private val context: Context) {
                     return@launch
                 }
 
-                var cursorPage = startPage
-                var cursorLine = startLine
-                var lookaheadKey: Pair<Int, Int>? = null
+                producerJob = launch(Dispatchers.Default) {
+                    var activeOfflineTts = initialTts
+                    var cursorPage = startPage
+                    var cursorLine = startLine
+                    var isFirstSegment = true
+                    var consecutiveEmptySpeakable = 0
+                    try {
+                        while (isActive && activeSessionId == newSession && neuralTrackSeq.get() == mySeq) {
+                            val segment = buildPhraseSegment(
+                                startPage = cursorPage,
+                                startLine = cursorLine,
+                                maxCharsLimit = if (isFirstSegment) 165 else 320,
+                                maxLinesLimit = if (isFirstSegment) 3 else 6
+                            ) ?: break
+                            isFirstSegment = false
 
-                while (isActive && activeSessionId == newSession) {
-                    val segment = buildPhraseSegment(cursorPage, cursorLine)
-                    if (segment == null) {
+                            val cleanSpeechText = sanitizeNeuralSpeechText(segment.combinedText)
+                            val (samples, sr) = if (cleanSpeechText.isBlank()) {
+                                FloatArray(0) to (if (persistentSampleRate > 0) persistentSampleRate else 22050)
+                            } else {
+                                val (generatedSamples, generatedSr, updatedTts) = synthesizeNeuralChunk(
+                                    modelId = modelId,
+                                    initialTts = activeOfflineTts,
+                                    text = cleanSpeechText,
+                                    sid = requestedSpeakerId,
+                                    speed = currentRate
+                                )
+                                activeOfflineTts = updatedTts
+                                if (generatedSamples.isEmpty()) {
+                                    consecutiveEmptySpeakable++
+                                    if (consecutiveEmptySpeakable >= 2) {
+                                        val modelName = NeuralVoiceCatalog.findById(modelId)?.displayName ?: "Neural voice"
+                                        _state.update {
+                                            it.copy(
+                                                playbackState = TtsPlaybackState.IDLE,
+                                                hasWordRangeTracking = false,
+                                                errorMessage = "$modelName could not generate audio. Try Repair / Re-download in Voice Studio."
+                                            )
+                                        }
+                                        break
+                                    }
+                                } else {
+                                    consecutiveEmptySpeakable = 0
+                                }
+                                generatedSamples to generatedSr
+                            }
+
+                            if (!isActive || activeSessionId != newSession || neuralTrackSeq.get() != mySeq) break
+
+                            val tailMs = 0.032f
+                            val (pcm, voiceSamples) = encodeNormalizedPcm(samples, sr, tailMs)
+                            val timeline = buildWeightedWordTimeline(segment.combinedText)
+                            channel.send(
+                                PreparedNeuralAudio(
+                                    segment = segment,
+                                    pcm = pcm,
+                                    totalVoiceSamples = voiceSamples,
+                                    sampleRate = sr,
+                                    wordTimeline = timeline
+                                )
+                            )
+
+                            val afterPos = findNextSpeakablePosition(segment.lastPageIndex, segment.lastLineIndex + 1)
+                                ?: break
+                            cursorPage = afterPos.first
+                            cursorLine = afterPos.second
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (t: Throwable) {
                         _state.update {
                             it.copy(
                                 playbackState = TtsPlaybackState.IDLE,
-                                activeCharStart = 0,
-                                activeCharEnd = 0,
-                                hasWordRangeTracking = false
+                                hasWordRangeTracking = false,
+                                errorMessage = "Neural speech interrupted: ${t.message ?: "synthesis error"}."
                             )
                         }
-                        break
+                    } finally {
+                        channel.close()
                     }
+                }
 
+                requestSpeechAudioFocus()
+                var lastRenderedPage = startPage
+                var playedAnyAudio = false
+
+                for (prepared in channel) {
+                    if (!isActive || activeSessionId != newSession || neuralTrackSeq.get() != mySeq) break
+
+                    val segment = prepared.segment
                     val firstSlice = segment.slices.first()
-                    if (firstSlice.pageIndex != cursorPage && cursorPage < firstSlice.pageIndex) {
+                    if (firstSlice.pageIndex > lastRenderedPage) {
                         onPageCompletedCallback?.invoke(firstSlice.pageIndex)
                     }
+                    lastRenderedPage = firstSlice.pageIndex
 
                     val wordBounds = findWordBounds(firstSlice.line.speechText)
                     val initialEnd = wordBounds.firstOrNull()?.second ?: 0
@@ -910,75 +1191,121 @@ class OfflineTtsEngine(private val context: Context) {
                             activeLineText = firstSlice.line.speechText,
                             activePhraseText = segment.combinedText,
                             activeCharStart = 0,
-                            activeCharEnd = initialEnd
+                            activeCharEnd = initialEnd,
+                            hasWordRangeTracking = true
                         )
                     }
                     onLineChangedCallback?.invoke(firstSlice.pageIndex, firstSlice.lineIndex)
 
-                    val cleanSpeechText = sanitizeNeuralSpeechText(segment.combinedText)
-                    val currentKey = segment.firstPageIndex to segment.firstLineIndex
-                    val (samples, sampleRate) = if (lookaheadKey == currentKey && lookaheadJob != null) {
-                        lookaheadJob.await()
-                    } else {
-                        lookaheadJob?.cancel()
-                        if (cleanSpeechText.isBlank()) {
-                            FloatArray(0) to 22050
-                        } else {
-                            val generated = offlineTts.generate(
-                                text = cleanSpeechText,
-                                sid = 0,
-                                speed = currentRate.coerceIn(0.50f, 2.00f)
+                    if (prepared.pcm.isEmpty() || prepared.sampleRate <= 0 || prepared.totalVoiceSamples <= 0) {
+                        continue
+                    }
+
+                    var initialPrimeOffset = 0
+                    if (persistentTrack == null || persistentSampleRate != prepared.sampleRate) {
+                        persistentTrack?.let { old -> releaseAudioTrackSafely(old) }
+                        persistentTrack = createStreamingAudioTrack(prepared.sampleRate).also { newTrack ->
+                            synchronized(neuralTrackLock) {
+                                if (neuralTrackSeq.get() != mySeq) {
+                                    runCatching { newTrack.release() }
+                                    return@launch
+                                }
+                                activeAudioTrack = newTrack
+                            }
+                            newTrack.setVolume(1.0f)
+                            // Prime first small slice before starting playback so the audio stream opens without underrun
+                            val primeSize = minOf(1024, prepared.pcm.size)
+                            val primed = newTrack.write(prepared.pcm, 0, primeSize, AudioTrack.WRITE_BLOCKING)
+                            if (primed > 0) {
+                                initialPrimeOffset = primed
+                                cumulativeFramesWritten = primed.toLong()
+                            } else {
+                                cumulativeFramesWritten = 0L
+                            }
+                            newTrack.play()
+                        }
+                        persistentSampleRate = prepared.sampleRate
+                    }
+
+                    val track = persistentTrack ?: break
+                    val segmentStartFrame = cumulativeFramesWritten - initialPrimeOffset
+                    val totalVoiceSamples = prepared.totalVoiceSamples
+                    val expectedDurationMs = (totalVoiceSamples * 1000L) / prepared.sampleRate.coerceAtLeast(8000)
+                    val segStartMs = SystemClock.elapsedRealtime()
+
+                    val chunkSize = 1024
+                    var offset = initialPrimeOffset
+                    while (isActive && activeSessionId == newSession && neuralTrackSeq.get() == mySeq && offset < prepared.pcm.size) {
+                        val toWrite = minOf(chunkSize, prepared.pcm.size - offset)
+                        val written = track.write(prepared.pcm, offset, toWrite, AudioTrack.WRITE_BLOCKING)
+                        if (written < 0) {
+                            throw IllegalStateException("AudioTrack write failed (code $written)")
+                        }
+                        if (written == 0) {
+                            delay(8L)
+                            continue
+                        }
+                        offset += written
+                        cumulativeFramesWritten += written
+
+                        if (prepared.wordTimeline.isNotEmpty()) {
+                            val localHead = (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - segmentStartFrame
+                            emitWordForHead(
+                                playbackHeadSamples = localHead.toInt().coerceAtLeast(0),
+                                totalSamples = totalVoiceSamples,
+                                timeline = prepared.wordTimeline,
+                                segment = segment
                             )
-                            generated.samples to generated.sampleRate
                         }
                     }
 
-                    // Pre-synthesize the next complete phrase while current phrase plays
-                    val nextPos = findNextSpeakablePosition(segment.lastPageIndex, segment.lastLineIndex + 1)
-                    val nextSegment = nextPos?.let { buildPhraseSegment(it.first, it.second) }
-                    val nextSpeechText = nextSegment?.let { sanitizeNeuralSpeechText(it.combinedText) }.orEmpty()
-                    if (nextSegment != null && nextSpeechText.isNotBlank()) {
-                        lookaheadKey = nextSegment.firstPageIndex to nextSegment.firstLineIndex
-                        lookaheadJob = async {
-                            val gen = offlineTts.generate(
-                                text = nextSpeechText,
-                                sid = 0,
-                                speed = currentRate.coerceIn(0.50f, 2.00f)
+                    playedAnyAudio = true
+
+                    // Keep active phrase highlight aligned until voice samples reach playback head
+                    while (isActive && activeSessionId == newSession && neuralTrackSeq.get() == mySeq) {
+                        val localHead = (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - segmentStartFrame
+                        val elapsed = SystemClock.elapsedRealtime() - segStartMs
+                        if (prepared.wordTimeline.isNotEmpty()) {
+                            emitWordForHead(
+                                playbackHeadSamples = localHead.toInt().coerceAtLeast(0),
+                                totalSamples = totalVoiceSamples,
+                                timeline = prepared.wordTimeline,
+                                segment = segment
                             )
-                            gen.samples to gen.sampleRate
                         }
-                    } else {
-                        lookaheadKey = null
-                        lookaheadJob = null
+                        val finishedByHead = localHead >= totalVoiceSamples
+                        val finishedByClock = elapsed >= expectedDurationMs + 140L
+                        if (finishedByHead || finishedByClock || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            break
+                        }
+                        delay(16L)
                     }
+                }
 
-                    if (!isActive || activeSessionId != newSession) break
-
-                    playAudioSamples(
-                        samples = samples,
-                        sampleRate = sampleRate,
-                        speechText = segment.combinedText,
-                        segment = segment,
-                        emitWordTiming = true
-                    )
-
-                    val afterPos = findNextSpeakablePosition(segment.lastPageIndex, segment.lastLineIndex + 1)
-                    if (afterPos == null) {
-                        _state.update {
-                            it.copy(
-                                playbackState = TtsPlaybackState.IDLE,
-                                activeCharStart = 0,
-                                activeCharEnd = 0,
-                                hasWordRangeTracking = false
-                            )
+                if (isActive && activeSessionId == newSession && neuralTrackSeq.get() == mySeq) {
+                    val drainingTrack = persistentTrack
+                    if (drainingTrack != null && cumulativeFramesWritten > 0L) {
+                        val drainDeadline = SystemClock.elapsedRealtime() + 450L
+                        while (isActive && activeSessionId == newSession && neuralTrackSeq.get() == mySeq) {
+                            val head = drainingTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                            if (head >= cumulativeFramesWritten ||
+                                SystemClock.elapsedRealtime() >= drainDeadline ||
+                                drainingTrack.playState != AudioTrack.PLAYSTATE_PLAYING
+                            ) {
+                                break
+                            }
+                            delay(20L)
                         }
-                        break
-                    } else {
-                        if (afterPos.first > segment.lastPageIndex) {
-                            onPageCompletedCallback?.invoke(afterPos.first)
-                        }
-                        cursorPage = afterPos.first
-                        cursorLine = afterPos.second
+                    } else if (playedAnyAudio) {
+                        delay(120L)
+                    }
+                    _state.update {
+                        it.copy(
+                            playbackState = TtsPlaybackState.IDLE,
+                            activeCharStart = 0,
+                            activeCharEnd = 0,
+                            hasWordRangeTracking = false
+                        )
                     }
                 }
             } catch (cancel: CancellationException) {
@@ -992,38 +1319,46 @@ class OfflineTtsEngine(private val context: Context) {
                     )
                 }
             } finally {
-                lookaheadJob?.cancel()
+                channel.close()
+                producerJob?.cancel()
+                abandonSpeechAudioFocus()
+                persistentTrack?.let { tr -> releaseAudioTrackSafely(tr) }
             }
         }
     }
 
-    private fun sanitizeNeuralSpeechText(text: String): String {
-        return text
-            .replace(Regex("[\\u0000-\\u001F]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-    }
-
-    private suspend fun playAudioSamples(
+    private fun encodeNormalizedPcm(
         samples: FloatArray,
         sampleRate: Int,
-        speechText: String,
-        segment: SpeechPhraseSegment?,
-        emitWordTiming: Boolean
-    ) {
-        if (samples.isEmpty() || sampleRate <= 0) return
-
-        val pcm = ShortArray(samples.size) { idx ->
-            (samples[idx].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+        tailSeconds: Float
+    ): Pair<ShortArray, Int> {
+        if (samples.isEmpty() || sampleRate <= 0) return ShortArray(0) to 0
+        var peak = 0f
+        for (s in samples) {
+            val a = abs(s)
+            if (a > peak) peak = a
         }
-        val totalSamples = pcm.size
+        val gain = if (peak in 0.002f..0.68f) {
+            (0.86f / peak).coerceIn(1.0f, 3.0f)
+        } else {
+            1.0f
+        }
+        val tailSamples = (sampleRate * tailSeconds).toInt().coerceAtLeast(256)
+        val totalSamples = samples.size
+        val paddedPcm = ShortArray(totalSamples + tailSamples)
+        for (idx in 0 until totalSamples) {
+            val scaled = (samples[idx] * gain).coerceIn(-0.98f, 0.98f)
+            paddedPcm[idx] = (scaled * 32767f).toInt().toShort()
+        }
+        return paddedPcm to totalSamples
+    }
 
+    private fun createStreamingAudioTrack(sampleRate: Int): AudioTrack {
         val minBufBytes = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
-
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -1038,46 +1373,172 @@ class OfflineTtsEngine(private val context: Context) {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minBufBytes * 2)
+            .setBufferSizeInBytes(maxOf(minBufBytes * 3, 16384))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            throw IllegalStateException("Audio output track failed to initialize (${sampleRate}Hz)")
+        }
+        return track
+    }
 
-        activeAudioTrack = track
+    private fun releaseAudioTrackSafely(track: AudioTrack) {
+        synchronized(neuralTrackLock) {
+            runCatching {
+                track.pause()
+                track.flush()
+                track.stop()
+                track.release()
+            }
+            if (activeAudioTrack === track) {
+                activeAudioTrack = null
+            }
+        }
+    }
+
+    private fun sanitizeNeuralSpeechText(text: String): String {
+        return text
+            .replace(Regex("[\\u0000-\\u001F]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun requestSpeechAudioFocus() {
+        val am = audioManager ?: return
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(attrs)
+                .setWillPauseWhenDucked(false)
+                .build()
+            activeFocusRequest = req
+            runCatching { am.requestAudioFocus(req) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            }
+        }
+    }
+
+    private fun abandonSpeechAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            activeFocusRequest?.let { req ->
+                runCatching { am.abandonAudioFocusRequest(req) }
+            }
+            activeFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(null) }
+        }
+    }
+
+    private suspend fun playAudioSamples(
+        samples: FloatArray,
+        sampleRate: Int,
+        speechText: String,
+        segment: SpeechPhraseSegment?,
+        emitWordTiming: Boolean,
+        trackSeq: Long
+    ) {
+        if (samples.isEmpty() || sampleRate <= 0) return
+
+        // Measure peak amplitude so softer VITS models (like VCTK / Piper medium) play at clear, loud volume
+        var peak = 0f
+        for (s in samples) {
+            val a = abs(s)
+            if (a > peak) peak = a
+        }
+        val gain = if (peak in 0.002f..0.68f) {
+            (0.86f / peak).coerceIn(1.0f, 3.0f)
+        } else {
+            1.0f
+        }
+
+        // Pad 75ms of clean silence at the end so HAL audio buffer drains completely without clipping final syllable
+        val tailSamples = (sampleRate * 0.075f).toInt().coerceAtLeast(512)
+        val totalSamples = samples.size
+        val paddedPcm = ShortArray(totalSamples + tailSamples)
+        for (idx in 0 until totalSamples) {
+            val scaled = (samples[idx] * gain).coerceIn(-0.98f, 0.98f)
+            paddedPcm[idx] = (scaled * 32767f).toInt().toShort()
+        }
+
+        val track = createStreamingAudioTrack(sampleRate)
+
+        synchronized(neuralTrackLock) {
+            if (neuralTrackSeq.get() != trackSeq) {
+                runCatching { track.release() }
+                return
+            }
+            activeAudioTrack?.let { old ->
+                runCatching {
+                    old.pause()
+                    old.flush()
+                    old.stop()
+                    old.release()
+                }
+            }
+            activeAudioTrack = track
+        }
 
         val wordTimeline = if (emitWordTiming) buildWeightedWordTimeline(speechText) else emptyList()
+        requestSpeechAudioFocus()
+
+        val expectedDurationMs = (totalSamples * 1000L) / sampleRate.coerceAtLeast(8000)
+        val startMs = SystemClock.elapsedRealtime()
 
         try {
+            track.setVolume(1.0f)
+            val primeSize = minOf(1024, paddedPcm.size)
+            val primed = track.write(paddedPcm, 0, primeSize, AudioTrack.WRITE_BLOCKING)
+            var offset = if (primed > 0) primed else 0
             track.play()
             val chunkSize = 1024
-            var offset = 0
-            while (coroutineContext.isActive && offset < totalSamples) {
-                val toWrite = minOf(chunkSize, totalSamples - offset)
-                val written = track.write(pcm, offset, toWrite, AudioTrack.WRITE_BLOCKING)
-                if (written <= 0) break
+            while (coroutineContext.isActive && neuralTrackSeq.get() == trackSeq && offset < paddedPcm.size) {
+                val toWrite = minOf(chunkSize, paddedPcm.size - offset)
+                val written = track.write(paddedPcm, offset, toWrite, AudioTrack.WRITE_BLOCKING)
+                if (written < 0) break
+                if (written == 0) {
+                    delay(8L)
+                    continue
+                }
                 offset += written
                 if (emitWordTiming && wordTimeline.isNotEmpty()) {
                     emitWordForHead(track.playbackHeadPosition, totalSamples, wordTimeline, segment)
                 }
             }
 
-            while (coroutineContext.isActive) {
+            while (coroutineContext.isActive && neuralTrackSeq.get() == trackSeq) {
                 val head = track.playbackHeadPosition
+                val elapsed = SystemClock.elapsedRealtime() - startMs
                 if (emitWordTiming && wordTimeline.isNotEmpty()) {
                     emitWordForHead(head, totalSamples, wordTimeline, segment)
                 }
-                if (head >= totalSamples - 128 || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                val finishedByHead = head >= totalSamples + (tailSamples / 3)
+                val finishedByClock = elapsed >= expectedDurationMs + 140L
+                if (finishedByHead || finishedByClock || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     break
                 }
-                delay(22L)
+                delay(20L)
             }
         } finally {
-            runCatching {
-                track.pause()
-                track.flush()
-                track.release()
-            }
-            if (activeAudioTrack === track) {
-                activeAudioTrack = null
+            abandonSpeechAudioFocus()
+            synchronized(neuralTrackLock) {
+                runCatching {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                    track.release()
+                }
+                if (activeAudioTrack === track) {
+                    activeAudioTrack = null
+                }
             }
         }
     }
@@ -1241,14 +1702,22 @@ class OfflineTtsEngine(private val context: Context) {
     }
 
     private fun stopNeuralOnly() {
+        neuralTrackSeq.incrementAndGet()
         neuralPreviewJob?.cancel()
         neuralPreviewJob = null
         neuralPlaybackJob?.cancel()
         neuralPlaybackJob = null
-        runCatching {
-            activeAudioTrack?.pause()
-            activeAudioTrack?.flush()
-            activeAudioTrack?.stop()
+        abandonSpeechAudioFocus()
+        synchronized(neuralTrackLock) {
+            activeAudioTrack?.let { tr ->
+                runCatching {
+                    tr.pause()
+                    tr.flush()
+                    tr.stop()
+                    tr.release()
+                }
+            }
+            activeAudioTrack = null
         }
     }
 
@@ -1316,7 +1785,12 @@ class OfflineTtsEngine(private val context: Context) {
      * Groups wrapped PDF lines into natural, complete phrases so TTS voices only pause at
      * genuine sentence or paragraph ends rather than taking awkward breaths after every line wrap.
      */
-    private fun buildPhraseSegment(startPage: Int, startLine: Int): SpeechPhraseSegment? {
+    private fun buildPhraseSegment(
+        startPage: Int,
+        startLine: Int,
+        maxCharsLimit: Int = 320,
+        maxLinesLimit: Int = 6
+    ): SpeechPhraseSegment? {
         val provider = currentPagesProvider ?: return null
         val firstPos = findNextSpeakablePosition(startPage, startLine) ?: return null
 
@@ -1394,7 +1868,7 @@ class OfflineTtsEngine(private val context: Context) {
 
             // Stop accumulating if phrase naturally ends on this line
             if (nextPos == null || nextLine == null) break
-            if (!joinsHyphen && isPhraseBoundaryAfter(item, nextLine, combinedSb.length, slices.size)) {
+            if (!joinsHyphen && isPhraseBoundaryAfter(item, nextLine, combinedSb.length, slices.size, maxCharsLimit, maxLinesLimit)) {
                 break
             }
 
@@ -1432,17 +1906,19 @@ class OfflineTtsEngine(private val context: Context) {
         currentLine: PdfLine,
         nextLine: PdfLine,
         accumulatedChars: Int,
-        lineCount: Int
+        lineCount: Int,
+        maxCharsLimit: Int = 320,
+        maxLinesLimit: Int = 6
     ): Boolean {
         val trimmed = currentLine.speechText.trim()
         if (endsWithSentenceTerminator(trimmed)) return true
 
         // Hard safety limits so buffering stays fast and responsive
-        if (accumulatedChars >= 320 || lineCount >= 6) return true
+        if (accumulatedChars >= maxCharsLimit || lineCount >= maxLinesLimit) return true
 
         // Break at strong clause punctuation once phrase is reasonably full
         val lastVisible = trimmed.trimEnd('”', '"', '’', '\'', ')', ']').lastOrNull()
-        if (accumulatedChars >= 135 && (lastVisible == ';' || lastVisible == ':' || lastVisible == ',')) {
+        if (accumulatedChars >= (maxCharsLimit * 0.45f).toInt() && (lastVisible == ';' || lastVisible == ':' || lastVisible == ',')) {
             return true
         }
 
@@ -1462,7 +1938,13 @@ class OfflineTtsEngine(private val context: Context) {
         val verticalGap = nextLine.topFraction - currentLine.bottomFraction
 
         // Column jump (next line is far higher up on the same page)
-        if (verticalGap < -lineHeight * 1.4f) return true
+        if (verticalGap < -lineHeight * 1.4f) {
+            val nextTrimmed = nextLine.speechText.trimStart()
+            val nextStartsLower = nextTrimmed.firstOrNull()?.isLowerCase() == true
+            val endsWithContinue = lastVisible == ',' || lastVisible == '-'
+            if (!nextStartsLower && !endsWithContinue) return true
+            return false
+        }
 
         // Clear paragraph spacing gap
         if (verticalGap > lineHeight * 1.15f) return true

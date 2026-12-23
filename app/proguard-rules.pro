@@ -18,6 +18,7 @@
 
 # Sherpa-ONNX JNI classes & callbacks invoked from C++ native code
 -keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class kotlin.jvm.functions.Function1 { *; }
 -dontwarn com.k2fsa.sherpa.onnx.**
 
 # PDFBox-Android reflection & font/encryption classes

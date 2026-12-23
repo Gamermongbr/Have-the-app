@@ -50,4 +50,17 @@
     <string name="switching_to_dark_ink">Switching to Dark Ink…</string>
     <string name="switching_to_pitch_black">Switching to Pitch Black…</string>
     <string name="switching_to_light_paper">Switching to Paper Light…</string>
+    <string name="library_tab">Library</string>
+    <string name="browse_tab">Browse</string>
+    <string name="browse_title">Browse Books</string>
+    <string name="browse_refresh">Refresh library catalog</string>
+    <string name="browse_search_books">Search online books</string>
+    <string name="browse_download_offline">Download Offline</string>
+    <string name="english_dictionary_title">English Dictionary</string>
+    <string name="dictionary_subtitle_clean">Definitions &amp; examples</string>
+    <string name="open_dictionary">Open English dictionary</string>
+    <string name="neural_engine_boost">Neural Engine Boost (Optional)</string>
+    <string name="cpu_strength_label">CPU Loading Strength</string>
+    <string name="hardware_accel_label">Hardware Acceleration</string>
+    <string name="boost_hint_copy">Boost synthesis speed for slower neural models. Falls back safely to CPU if unsupported.</string>
 </resources>

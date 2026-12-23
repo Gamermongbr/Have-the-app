@@ -42,6 +42,7 @@ class PdfEngine(private val context: Context) {
     private var pdfBoxInitialized = false
     private val renderMutex = Mutex()
     private val textMutex = Mutex()
+    private val priorityTextWaiters = java.util.concurrent.atomic.AtomicInteger(0)
     private val textCache = ConcurrentHashMap<String, PdfPageTextData>()
 
     private val maxCacheKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt() / 6
@@ -282,21 +283,26 @@ class PdfEngine(private val context: Context) {
         textCache[cacheKey]?.let { return@withContext it }
 
         ensurePdfBox()
-        textMutex.withLock {
-            textCache[cacheKey]?.let { return@withLock it }
-            val result = runCatching {
-                val uri = Uri.parse(uriString)
-                openInputStream(uri)?.use { stream ->
-                    PDDocument.load(stream, MemoryUsageSetting.setupMixed(4L * 1024L * 1024L)).use { doc ->
-                        extractSinglePageFromDoc(doc, pageIndex)
-                    }
-                } ?: PdfPageTextData(pageIndex, 0.7727f, emptyList())
-            }.getOrElse {
-                PdfPageTextData(pageIndex, 0.7727f, emptyList())
-            }
+        priorityTextWaiters.incrementAndGet()
+        try {
+            textMutex.withLock {
+                textCache[cacheKey]?.let { return@withLock it }
+                val result = runCatching {
+                    val uri = Uri.parse(uriString)
+                    openInputStream(uri)?.use { stream ->
+                        PDDocument.load(stream, MemoryUsageSetting.setupMixed(4L * 1024L * 1024L)).use { doc ->
+                            extractSinglePageFromDoc(doc, pageIndex)
+                        }
+                    } ?: PdfPageTextData(pageIndex, 0.7727f, emptyList())
+                }.getOrElse {
+                    PdfPageTextData(pageIndex, 0.7727f, emptyList())
+                }
 
-            textCache[cacheKey] = result
-            result
+                textCache[cacheKey] = result
+                result
+            }
+        } finally {
+            priorityTextWaiters.decrementAndGet()
         }
     }
 
@@ -313,26 +319,40 @@ class PdfEngine(private val context: Context) {
         if (orderedPages.isEmpty()) return@withContext
 
         ensurePdfBox()
-        textMutex.withLock {
-            val remaining = orderedPages.filter { !textCache.containsKey("$documentId:$it") }
-            if (remaining.isEmpty()) return@withLock
-
-            runCatching {
+        var cursor = 0
+        while (cursor < orderedPages.size) {
+            currentCoroutineContext().ensureActive()
+            if (priorityTextWaiters.get() > 0) {
+                yield()
+                continue
+            }
+            textMutex.withLock {
                 val uri = Uri.parse(uriString)
-                openInputStream(uri)?.use { stream ->
-                    PDDocument.load(stream, MemoryUsageSetting.setupMixed(4L * 1024L * 1024L)).use { doc ->
-                        for (pageIdx in remaining) {
-                            currentCoroutineContext().ensureActive()
-                            val key = "$documentId:$pageIdx"
-                            val cached = textCache[key]
-                            val extracted = cached ?: extractSinglePageFromDoc(doc, pageIdx).also {
-                                textCache[key] = it
+                runCatching {
+                    openInputStream(uri)?.use { stream ->
+                        PDDocument.load(stream, MemoryUsageSetting.setupMixed(4L * 1024L * 1024L)).use { doc ->
+                            while (cursor < orderedPages.size) {
+                                currentCoroutineContext().ensureActive()
+                                val pageIdx = orderedPages[cursor]
+                                cursor++
+                                val key = "$documentId:$pageIdx"
+                                val cached = textCache[key]
+                                val extracted = cached ?: extractSinglePageFromDoc(doc, pageIdx).also {
+                                    textCache[key] = it
+                                }
+                                onPageReady(extracted)
+                                if (priorityTextWaiters.get() > 0) {
+                                    // Yield lock immediately so user's Play / Tap / Lookup runs without delay
+                                    break
+                                }
+                                yield()
                             }
-                            onPageReady(extracted)
-                            yield()
                         }
                     }
                 }
+            }
+            if (cursor < orderedPages.size) {
+                yield()
             }
         }
     }
@@ -435,108 +455,501 @@ class PdfEngine(private val context: Context) {
     }
 }
 
+data class LayoutAtom<T>(
+    val payload: T,
+    val leftF: Float,
+    val topF: Float,
+    val rightF: Float,
+    val bottomF: Float,
+    val baselineF: Float,
+    val heightF: Float,
+    val charCount: Int,
+    val textPreview: String = "",
+    val isTallDropCap: Boolean = false
+)
+
+data class LayoutSegment<T>(
+    val atoms: List<LayoutAtom<T>>,
+    val leftF: Float,
+    val topF: Float,
+    val rightF: Float,
+    val bottomF: Float,
+    val heightF: Float,
+    val charCount: Int
+)
+
+object PdfColumnLayoutAnalyzer {
+
+    private data class VisualRow<T>(
+        val atoms: MutableList<LayoutAtom<T>>,
+        var refBaselineF: Float,
+        var maxHeightF: Float
+    )
+
+    private data class AnalyzedRow<T>(
+        val chunks: List<LayoutSegment<T>>,
+        val topF: Float,
+        val bottomF: Float,
+        val heightF: Float,
+        val isFullWidthBridge: Boolean,
+        val splitCandidates: List<Float>
+    )
+
+    fun <T> orderSegments(atoms: List<LayoutAtom<T>>): List<LayoutSegment<T>> {
+        if (atoms.isEmpty()) return emptyList()
+
+        // Step 1: Adjust tall single-letter drop caps onto the top line they open (e.g., "V" + "isual")
+        val normalizedAtoms = adjustDropCapBaselines(atoms)
+
+        // Step 2: Group into horizontal visual rows by baseline
+        val sortedByY = normalizedAtoms.sortedWith(compareBy<LayoutAtom<T>> { it.baselineF }.thenBy { it.leftF })
+        val visualRows = mutableListOf<VisualRow<T>>()
+        for (atom in sortedByY) {
+            val target = visualRows.lastOrNull()?.takeIf { row ->
+                val tol = max(row.maxHeightF, atom.heightF) * 0.52f
+                abs(atom.baselineF - row.refBaselineF) <= tol
+            }
+            if (target != null) {
+                target.atoms.add(atom)
+                if (!atom.isTallDropCap && atom.heightF < target.maxHeightF * 1.45f) {
+                    target.maxHeightF = max(target.maxHeightF, atom.heightF)
+                }
+            } else {
+                visualRows.add(
+                    VisualRow(
+                        atoms = mutableListOf(atom),
+                        refBaselineF = atom.baselineF,
+                        maxHeightF = atom.heightF
+                    )
+                )
+            }
+        }
+
+        // Step 3: Build row chunk analyses over full page width [0f..1f]
+        val orderedSegments = mutableListOf<LayoutSegment<T>>()
+        partitionBand(
+            rawRows = visualRows.map { row ->
+                row.atoms.sortBy { it.leftF }
+                row.atoms
+            },
+            minX = 0f,
+            maxX = 1f,
+            depth = 0,
+            out = orderedSegments
+        )
+        return orderedSegments
+    }
+
+    private fun <T> adjustDropCapBaselines(atoms: List<LayoutAtom<T>>): List<LayoutAtom<T>> {
+        val heights = atoms.filter { it.charCount >= 2 }.map { it.heightF }.sorted()
+        if (heights.isEmpty()) return atoms
+        val medianHeight = heights[heights.size / 2].coerceAtLeast(0.008f)
+
+        return atoms.map { atom ->
+            if (!atom.isTallDropCap &&
+                !(atom.charCount == 1 &&
+                    atom.textPreview.firstOrNull()?.isLetter() == true &&
+                    atom.heightF >= medianHeight * 1.55f)
+            ) {
+                return@map atom
+            }
+            val partner = atoms.firstOrNull { cand ->
+                cand !== atom &&
+                    cand.charCount >= 2 &&
+                    cand.textPreview.firstOrNull()?.isLowerCase() == true &&
+                    abs(cand.topF - atom.topF) <= cand.heightF * 0.90f &&
+                    (cand.leftF - atom.rightF) in (-0.006f)..(atom.heightF * 1.15f)
+            }
+            if (partner != null) {
+                atom.copy(
+                    baselineF = partner.baselineF,
+                    isTallDropCap = true
+                )
+            } else {
+                atom
+            }
+        }
+    }
+
+    private fun <T> analyzeRow(
+        sortedAtoms: List<LayoutAtom<T>>,
+        minX: Float,
+        maxX: Float,
+        gapScale: Float = 1.18f
+    ): AnalyzedRow<T> {
+        val nonDropHeights = sortedAtoms.filter { !it.isTallDropCap }.map { it.heightF }
+        val rowHeight = (nonDropHeights.maxOrNull() ?: sortedAtoms.maxOf { it.heightF }).coerceAtLeast(0.008f)
+        val splitGapThresh = max(rowHeight * gapScale, 0.011f)
+        val bandWidth = (maxX - minX).coerceAtLeast(0.1f)
+
+        val chunks = mutableListOf<LayoutSegment<T>>()
+        var curAtoms = mutableListOf<LayoutAtom<T>>()
+        for (atom in sortedAtoms) {
+            if (curAtoms.isNotEmpty()) {
+                val prevRight = curAtoms.last().rightF
+                if (atom.leftF - prevRight > splitGapThresh) {
+                    chunks.add(buildSegment(curAtoms))
+                    curAtoms = mutableListOf()
+                }
+            }
+            curAtoms.add(atom)
+        }
+        if (curAtoms.isNotEmpty()) {
+            chunks.add(buildSegment(curAtoms))
+        }
+
+        val leftInterior = minX + bandWidth * 0.25f
+        val rightInterior = maxX - bandWidth * 0.25f
+        val splitCandidates = mutableListOf<Float>()
+        for (i in 0 until chunks.lastIndex) {
+            val leftChunk = chunks[i]
+            val rightChunk = chunks[i + 1]
+            val gapMid = (leftChunk.rightF + rightChunk.leftF) * 0.5f
+            if (gapMid in leftInterior..rightInterior) {
+                val leftOk = (leftChunk.rightF - leftChunk.leftF) >= bandWidth * 0.06f || leftChunk.charCount >= 6
+                val rightOk = (rightChunk.rightF - rightChunk.leftF) >= bandWidth * 0.06f || rightChunk.charCount >= 6
+                if (leftOk && rightOk) {
+                    splitCandidates.add(gapMid)
+                }
+            }
+        }
+
+        val spanLeft = minX + bandWidth * 0.34f
+        val spanRight = maxX - bandWidth * 0.34f
+        val hasBridgingChunk = chunks.any { c ->
+            c.leftF <= spanLeft &&
+                c.rightF >= spanRight &&
+                (c.rightF - c.leftF) >= bandWidth * 0.28f
+        }
+
+        return AnalyzedRow(
+            chunks = chunks,
+            topF = sortedAtoms.minOf { it.topF },
+            bottomF = sortedAtoms.maxOf { it.bottomF },
+            heightF = rowHeight,
+            isFullWidthBridge = hasBridgingChunk,
+            splitCandidates = splitCandidates
+        )
+    }
+
+    private fun <T> partitionBand(
+        rawRows: List<List<LayoutAtom<T>>>,
+        minX: Float,
+        maxX: Float,
+        depth: Int,
+        out: MutableList<LayoutSegment<T>>
+    ) {
+        if (rawRows.isEmpty()) return
+        val bandWidth = maxX - minX
+        if (depth >= 2 || bandWidth < 0.28f || rawRows.size < 3) {
+            for (rowAtoms in rawRows) {
+                out.add(buildSegment(rowAtoms))
+            }
+            return
+        }
+
+        val initialAnalyzed = rawRows.map { analyzeRow(it, minX, maxX, gapScale = 1.18f) }
+
+        // Check global dominant gutter for this band before finalizing bridging barriers
+        // so one tight gutter row (e.g. ~0.85 * lineHeight) inside a 2-column block does not split columns.
+        val dominantGutter = findBestGutter(initialAnalyzed, minX, maxX)
+        val analyzed = if (dominantGutter != null) {
+            initialAnalyzed.mapIndexed { idx, row ->
+                if (!row.isFullWidthBridge) row
+                else refineRowWithKnownGutter(rawRows[idx], dominantGutter, minX, maxX) ?: row
+            }
+        } else {
+            initialAnalyzed
+        }
+
+        // Split vertically around full-width bridging rows (e.g. Title / Authors above 2-column body)
+        var cursor = 0
+        while (cursor < analyzed.size) {
+            if (analyzed[cursor].isFullWidthBridge) {
+                out.add(buildSegment(rawRows[cursor]))
+                cursor++
+                continue
+            }
+            val subStart = cursor
+            while (cursor < analyzed.size && !analyzed[cursor].isFullWidthBridge) {
+                cursor++
+            }
+            val subAnalyzed = analyzed.subList(subStart, cursor)
+            val subRaw = rawRows.subList(subStart, cursor)
+
+            val gutterX = findBestGutter(subAnalyzed, minX, maxX)
+            if (gutterX == null) {
+                for (rowAtoms in subRaw) {
+                    out.add(buildSegment(rowAtoms))
+                }
+            } else {
+                val leftRows = mutableListOf<List<LayoutAtom<T>>>()
+                val rightRows = mutableListOf<List<LayoutAtom<T>>>()
+                for (row in subAnalyzed) {
+                    val leftAtoms = mutableListOf<LayoutAtom<T>>()
+                    val rightAtoms = mutableListOf<LayoutAtom<T>>()
+                    for (chunk in row.chunks) {
+                        val center = (chunk.leftF + chunk.rightF) * 0.5f
+                        if (center < gutterX) {
+                            leftAtoms.addAll(chunk.atoms)
+                        } else {
+                            rightAtoms.addAll(chunk.atoms)
+                        }
+                    }
+                    if (leftAtoms.isNotEmpty()) {
+                        leftAtoms.sortBy { it.leftF }
+                        leftRows.add(leftAtoms)
+                    }
+                    if (rightAtoms.isNotEmpty()) {
+                        rightAtoms.sortBy { it.leftF }
+                        rightRows.add(rightAtoms)
+                    }
+                }
+                partitionBand(leftRows, minX = minX, maxX = gutterX, depth = depth + 1, out = out)
+                partitionBand(rightRows, minX = gutterX, maxX = maxX, depth = depth + 1, out = out)
+            }
+        }
+    }
+
+    private fun <T> refineRowWithKnownGutter(
+        rowAtoms: List<LayoutAtom<T>>,
+        gutterX: Float,
+        minX: Float,
+        maxX: Float
+    ): AnalyzedRow<T>? {
+        val rowHeight = rowAtoms.maxOf { it.heightF }.coerceAtLeast(0.008f)
+        val gutterZone = ((gutterX - 0.025f).coerceAtLeast(minX))..((gutterX + 0.025f).coerceAtMost(maxX))
+        val hasGutterBreak = (0 until rowAtoms.lastIndex).any { idx ->
+            val l = rowAtoms[idx]
+            val r = rowAtoms[idx + 1]
+            val mid = (l.rightF + r.leftF) * 0.5f
+            mid in gutterZone && (r.leftF - l.rightF) >= rowHeight * 0.72f
+        }
+        return if (hasGutterBreak) analyzeRow(rowAtoms, minX, maxX, gapScale = 0.72f) else null
+    }
+
+    private fun <T> findBestGutter(
+        rows: List<AnalyzedRow<T>>,
+        minX: Float,
+        maxX: Float
+    ): Float? {
+        val bandWidth = maxX - minX
+        val candidateXs = rows.flatMap { it.splitCandidates }.distinct().sorted()
+        if (candidateXs.isEmpty()) return null
+
+        var bestGutter: Float? = null
+        var bestScore = Int.MIN_VALUE
+
+        for (gx in candidateXs) {
+            var coexistingCount = 0
+            var crossingCount = 0
+            var maxLeftWidth = 0f
+            var maxRightWidth = 0f
+
+            for (row in rows) {
+                var hasLeft = false
+                var hasRight = false
+                var crosses = false
+                for (chunk in row.chunks) {
+                    val width = chunk.rightF - chunk.leftF
+                    val crossesTightly = chunk.leftF < gx - 0.004f && chunk.rightF > gx + 0.004f
+                    if (crossesTightly) {
+                        crosses = true
+                    } else if ((chunk.leftF + chunk.rightF) * 0.5f < gx) {
+                        hasLeft = true
+                        if (width > maxLeftWidth) maxLeftWidth = width
+                    } else {
+                        hasRight = true
+                        if (width > maxRightWidth) maxRightWidth = width
+                    }
+                }
+                if (crosses) {
+                    crossingCount++
+                } else if (hasLeft && hasRight) {
+                    coexistingCount++
+                }
+            }
+
+            // Require at least 3 truly side-by-side rows and real prose width on both sides
+            // (prevents short right-hand page numbers in TOC or single-column paragraph tails from splitting)
+            val realColumnWidths = maxLeftWidth >= bandWidth * 0.12f && maxRightWidth >= bandWidth * 0.12f
+            val lowCrossing = crossingCount == 0 || (coexistingCount >= crossingCount * 4)
+            if (coexistingCount >= 3 && realColumnWidths && lowCrossing) {
+                val score = coexistingCount * 10 - crossingCount * 30
+                if (score > bestScore) {
+                    bestScore = score
+                    bestGutter = gx
+                }
+            }
+        }
+        return bestGutter
+    }
+
+    private fun <T> buildSegment(atoms: List<LayoutAtom<T>>): LayoutSegment<T> {
+        val left = atoms.minOf { it.leftF }
+        val top = atoms.minOf { it.topF }
+        val right = atoms.maxOf { it.rightF }
+        val bottom = atoms.maxOf { it.bottomF }
+        val height = atoms.filter { !it.isTallDropCap }.maxOfOrNull { it.heightF }
+            ?: atoms.maxOf { it.heightF }
+        return LayoutSegment(
+            atoms = atoms.toList(),
+            leftF = left,
+            topF = top,
+            rightF = right,
+            bottomF = bottom,
+            heightF = height,
+            charCount = atoms.sumOf { it.charCount }
+        )
+    }
+}
+
 private class LineBoundingBoxStripper(
     private val pageWidth: Float,
     private val pageHeight: Float
 ) : PDFTextStripper() {
 
-    private data class RawSpan(
-        val text: String,
+    private data class RawAtom(
         val positions: List<TextPosition>,
         val left: Float,
         val top: Float,
         val right: Float,
         val bottom: Float,
         val baselineY: Float,
-        val avgHeight: Float
+        val avgHeight: Float,
+        val trimmedText: String
     )
 
-    private val spans = mutableListOf<RawSpan>()
+    private val atoms = mutableListOf<RawAtom>()
 
     override fun writeString(text: String, textPositions: MutableList<TextPosition>) {
         if (text.isBlank() || textPositions.isEmpty()) return
 
-        var minX = Float.MAX_VALUE
-        var maxRight = 0f
-        var minTop = Float.MAX_VALUE
-        var maxBottom = 0f
-        var baselineSum = 0f
-        var heightSum = 0f
+        var currentPositions = mutableListOf<TextPosition>()
+        var prevRightPx = -1f
+        var prevHeight = 0f
 
-        for (tp in textPositions) {
-            val x = tp.xDirAdj
-            val y = tp.yDirAdj
-            val w = tp.widthDirAdj
-            val h = tp.heightDir.coerceAtLeast(6f)
-            minX = min(minX, x)
-            maxRight = max(maxRight, x + w)
-            minTop = min(minTop, y - h * 1.12f)
-            maxBottom = max(maxBottom, y + h * 0.28f)
-            baselineSum += y
-            heightSum += h
+        fun flushCurrent() {
+            if (currentPositions.isEmpty()) return
+            var minX = Float.MAX_VALUE
+            var maxRight = 0f
+            var minTop = Float.MAX_VALUE
+            var maxBottom = 0f
+            var baselineSum = 0f
+            var heightSum = 0f
+            val sb = StringBuilder()
+
+            for (tp in currentPositions) {
+                val u = tp.unicode.orEmpty()
+                if (u.isEmpty()) continue
+                val x = tp.xDirAdj
+                val y = tp.yDirAdj
+                val w = tp.widthDirAdj
+                val h = tp.heightDir.coerceAtLeast(6f)
+                minX = min(minX, x)
+                maxRight = max(maxRight, x + w)
+                minTop = min(minTop, y - h * 1.12f)
+                maxBottom = max(maxBottom, y + h * 0.28f)
+                baselineSum += y
+                heightSum += h
+                sb.append(u)
+            }
+            val clean = sb.toString().trim()
+            if (clean.isNotEmpty() && minX < Float.MAX_VALUE) {
+                val count = currentPositions.size.toFloat()
+                atoms.add(
+                    RawAtom(
+                        positions = currentPositions.toList(),
+                        left = minX,
+                        top = minTop,
+                        right = maxRight,
+                        bottom = maxBottom,
+                        baselineY = baselineSum / count,
+                        avgHeight = (heightSum / count).coerceAtLeast(8f),
+                        trimmedText = clean
+                    )
+                )
+            }
+            currentPositions = mutableListOf()
         }
 
-        val count = textPositions.size.toFloat()
-        spans.add(
-            RawSpan(
-                text = text,
-                positions = textPositions.toList(),
-                left = minX,
-                top = minTop,
-                right = maxRight,
-                bottom = maxBottom,
-                baselineY = baselineSum / count,
-                avgHeight = (heightSum / count).coerceAtLeast(8f)
-            )
-        )
+        for (tp in textPositions) {
+            val unicode = tp.unicode.orEmpty()
+            if (unicode.isBlank()) {
+                flushCurrent()
+                prevRightPx = -1f
+                continue
+            }
+            val h = tp.heightDir.coerceAtLeast(6f)
+            val x = tp.xDirAdj
+            val r = x + tp.widthDirAdj
+            if (currentPositions.isNotEmpty() && prevRightPx >= 0f) {
+                val gap = x - prevRightPx
+                val wordBreakThresh = max(prevHeight, h) * 0.22f
+                if (gap > wordBreakThresh) {
+                    flushCurrent()
+                }
+            }
+            currentPositions.add(tp)
+            prevRightPx = r
+            prevHeight = h
+        }
+        flushCurrent()
     }
 
     fun buildLines(pageIndex: Int): List<PdfLine> {
-        if (spans.isEmpty() || pageWidth <= 0f || pageHeight <= 0f) return emptyList()
+        if (atoms.isEmpty() || pageWidth <= 0f || pageHeight <= 0f) return emptyList()
 
-        val sortedSpans = spans.sortedWith(compareBy<RawSpan> { it.baselineY }.thenBy { it.left })
-        val mergedLines = mutableListOf<MutableList<RawSpan>>()
-
-        for (span in sortedSpans) {
-            val targetGroup = mergedLines.lastOrNull()?.let { lastGroup ->
-                val ref = lastGroup.first()
-                val tolerance = max(ref.avgHeight, span.avgHeight) * 0.55f
-                if (abs(span.baselineY - ref.baselineY) <= tolerance) lastGroup else null
-            }
-            if (targetGroup != null) {
-                targetGroup.add(span)
-            } else {
-                mergedLines.add(mutableListOf(span))
-            }
+        val layoutAtoms = atoms.map { atom ->
+            LayoutAtom(
+                payload = atom,
+                leftF = (atom.left / pageWidth).coerceIn(0f, 1f),
+                topF = (atom.top / pageHeight).coerceIn(0f, 1f),
+                rightF = (atom.right / pageWidth).coerceIn(0f, 1f),
+                bottomF = (atom.bottom / pageHeight).coerceIn(0f, 1f),
+                baselineF = (atom.baselineY / pageHeight).coerceIn(0f, 1f),
+                heightF = (atom.avgHeight / pageHeight).coerceIn(0.004f, 0.25f),
+                charCount = atom.trimmedText.length,
+                textPreview = atom.trimmedText
+            )
         }
 
+        val orderedSegments = PdfColumnLayoutAnalyzer.orderSegments(layoutAtoms)
         val result = mutableListOf<PdfLine>()
         var lineIdx = 0
 
-        for (group in mergedLines) {
-            val ordered = group.sortedBy { it.left }
+        for (segment in orderedSegments) {
+            val ordered = segment.atoms
             val rawSb = StringBuilder()
             val speechSb = StringBuilder()
             val charBoxes = mutableListOf<PdfCharBox>()
 
-            var prevRightPx: Float? = null
+            var prevAtom: LayoutAtom<RawAtom>? = null
             var minX = Float.MAX_VALUE
             var minTop = Float.MAX_VALUE
             var maxRight = 0f
             var maxBottom = 0f
 
-            for (span in ordered) {
-                if (prevRightPx != null && span.left - prevRightPx > span.avgHeight * 0.20f) {
-                    if (speechSb.isNotEmpty() && !speechSb.last().isWhitespace()) {
-                        rawSb.append(' ')
-                        speechSb.append(' ')
-                        val gapLeft = (prevRightPx / pageWidth).coerceIn(0f, 1f)
-                        val gapRight = (span.left / pageWidth).coerceIn(gapLeft, 1f)
-                        charBoxes.add(PdfCharBox(gapLeft, gapRight))
+            for (layoutAtom in ordered) {
+                val rawAtom = layoutAtom.payload
+                val prev = prevAtom
+                if (prev != null) {
+                    val gapPx = rawAtom.left - prev.payload.right
+                    val isDropCapWordJoin = prev.isTallDropCap &&
+                        prev.charCount == 1 &&
+                        rawAtom.trimmedText.firstOrNull()?.isLowerCase() == true
+                    if (!isDropCapWordJoin && gapPx > rawAtom.avgHeight * 0.16f) {
+                        if (speechSb.isNotEmpty() && !speechSb.last().isWhitespace()) {
+                            rawSb.append(' ')
+                            speechSb.append(' ')
+                            val gapLeft = (prev.payload.right / pageWidth).coerceIn(0f, 1f)
+                            val gapRight = (rawAtom.left / pageWidth).coerceIn(gapLeft, 1f)
+                            charBoxes.add(PdfCharBox(gapLeft, gapRight))
+                        }
                     }
                 }
 
-                for (tp in span.positions) {
+                for (tp in rawAtom.positions) {
                     val tpLeft = (tp.xDirAdj / pageWidth).coerceIn(0f, 1f)
                     val tpRight = ((tp.xDirAdj + tp.widthDirAdj) / pageWidth).coerceIn(tpLeft, 1f)
                     val unicode = tp.unicode.orEmpty()
@@ -557,11 +970,11 @@ private class LineBoundingBoxStripper(
                     }
                 }
 
-                prevRightPx = span.right
-                minX = min(minX, span.left)
-                minTop = min(minTop, span.top)
-                maxRight = max(maxRight, span.right)
-                maxBottom = max(maxBottom, span.bottom)
+                prevAtom = layoutAtom
+                minX = min(minX, rawAtom.left)
+                minTop = min(minTop, rawAtom.top)
+                maxRight = max(maxRight, rawAtom.right)
+                maxBottom = max(maxBottom, rawAtom.bottom)
             }
 
             // Trim trailing space so speechText matches charBoxes 1:1

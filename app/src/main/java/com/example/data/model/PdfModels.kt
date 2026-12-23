@@ -74,7 +74,8 @@ enum class VoiceAccentFilter {
     ALL,
     AMERICAN,
     BRITISH,
-    MALE
+    MALE,
+    MULTI_SPEAKER
 }
 
 data class DeviceTtsEngineInfo(
@@ -104,8 +105,12 @@ data class NeuralVoiceModelSpec(
     val qualityTag: String,
     val approxSizeMb: Int,
     val archiveName: String,
-    val samplePhrase: String
+    val samplePhrase: String,
+    val expectedSpeakers: Int = 1
 ) {
+    val isMultiSpeaker: Boolean
+        get() = expectedSpeakers > 1
+
     val downloadUrl: String
         get() = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$archiveName"
 }
@@ -118,7 +123,11 @@ sealed interface NeuralDownloadState {
         val totalBytes: Long
     ) : NeuralDownloadState
     data object Extracting : NeuralDownloadState
-    data class Downloaded(val sizeBytes: Long) : NeuralDownloadState
+    data class Downloaded(
+        val sizeBytes: Long,
+        val speakerCount: Int = 1,
+        val speakerNames: List<String> = emptyList()
+    ) : NeuralDownloadState
     data class Error(val message: String) : NeuralDownloadState
 }
 
@@ -161,6 +170,18 @@ enum class LinerTone {
     MONOCHROME
 }
 
+enum class NeuralComputeMode {
+    BALANCED,
+    FAST,
+    TURBO
+}
+
+enum class NeuralAccelProvider {
+    CPU,
+    XNNPACK,
+    NNAPI_GPU
+}
+
 data class ReaderPreferences(
     val layoutMode: PdfLayoutMode = PdfLayoutMode.SCROLL,
     val colorMode: PdfColorMode = PdfColorMode.ORIGINAL,
@@ -170,6 +191,9 @@ data class ReaderPreferences(
     val preferredDeviceEnginePackage: String = "",
     val selectedRawVoiceName: String = "",
     val selectedNeuralVoiceId: String = "",
+    val selectedNeuralSpeakerId: Int = 0,
+    val neuralComputeMode: NeuralComputeMode = NeuralComputeMode.FAST,
+    val neuralAccelProvider: NeuralAccelProvider = NeuralAccelProvider.CPU,
     val speechRate: Float = 1.0f,
     val speechPitch: Float = 1.0f,
     val showLiveCaption: Boolean = true,
@@ -182,5 +206,6 @@ data class ReaderPreferences(
     val timingSyncMultiplier: Float = 1.0f,
     val selectedAmbientTrackId: String = "",
     val ambientVolume: Float = 0.35f,
-    val allowedTreeUris: Set<String> = emptySet()
+    val allowedTreeUris: Set<String> = emptySet(),
+    val tapWordForDictionary: Boolean = false
 )

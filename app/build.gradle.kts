@@ -98,7 +98,7 @@ android {
     resources.excludes.add("DebugProbesKt.bin")
   }
   androidResources {
-    noCompress += listOf("onnx", "bin", "fst", "txt")
+    noCompress += listOf("onnx", "bin", "fst", "txt", "gz")
   }
 }
 

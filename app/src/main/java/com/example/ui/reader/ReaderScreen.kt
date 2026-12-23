@@ -106,7 +106,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -117,6 +120,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.dictionary.EnglishLemmatizer
 import com.example.data.model.LinerTone
 import com.example.data.model.LinerVisualStyle
 import com.example.data.model.PdfColorMode
@@ -129,6 +133,7 @@ import com.example.ui.theme.EditorialCobalt
 import com.example.ui.theme.LinerAmberDark
 import com.example.ui.theme.LinerAmberLight
 import com.example.ui.theme.LuminousIndigo
+import com.example.ui.theme.NewsreaderFontFamily
 import com.example.ui.theme.ObsidianBackground
 import com.example.ui.theme.PaperSurface
 import com.example.ui.theme.PitchBlackBackground
@@ -400,7 +405,18 @@ fun ReaderScreen(
                                     charStart = if (activePageForLiner == pageIndex) state.ttsState.activeCharStart else 0,
                                     charEnd = if (activePageForLiner == pageIndex) state.ttsState.activeCharEnd else 0,
                                     hasWordRangeTracking = if (activePageForLiner == pageIndex) state.ttsState.hasWordRangeTracking else false,
+                                    highlightedWord = state.highlightedDictWord?.takeIf { it.pageIndex == pageIndex },
+                                    tapWordForDictionary = state.preferences.tapWordForDictionary,
                                     onTapLine = { lineIdx -> viewModel.onLineTapped(pageIndex, lineIdx) },
+                                    onLookupWord = { word, sourceLine, wordRange, highlight ->
+                                        viewModel.lookupWordInDictionary(
+                                            rawWord = word,
+                                            contextLineText = sourceLine.text,
+                                            highlight = highlight,
+                                            sourceLine = sourceLine,
+                                            wordCharRangeInLine = wordRange
+                                        )
+                                    },
                                     onTapBlank = { viewModel.toggleChrome() },
                                     onDoubleTap = {
                                         zoomScale = if (zoomScale > 1.2f) 1f else 1.75f
@@ -466,7 +482,18 @@ fun ReaderScreen(
                                     charStart = if (activePageForLiner == pageIndex) state.ttsState.activeCharStart else 0,
                                     charEnd = if (activePageForLiner == pageIndex) state.ttsState.activeCharEnd else 0,
                                     hasWordRangeTracking = if (activePageForLiner == pageIndex) state.ttsState.hasWordRangeTracking else false,
+                                    highlightedWord = state.highlightedDictWord?.takeIf { it.pageIndex == pageIndex },
+                                    tapWordForDictionary = state.preferences.tapWordForDictionary,
                                     onTapLine = { lineIdx -> viewModel.onLineTapped(pageIndex, lineIdx) },
+                                    onLookupWord = { word, sourceLine, wordRange, highlight ->
+                                        viewModel.lookupWordInDictionary(
+                                            rawWord = word,
+                                            contextLineText = sourceLine.text,
+                                            highlight = highlight,
+                                            sourceLine = sourceLine,
+                                            wordCharRangeInLine = wordRange
+                                        )
+                                    },
                                     onTapBlank = { viewModel.toggleChrome() },
                                     onDoubleTap = {
                                         zoomScale = if (zoomScale > 1.2f) 1f else 1.75f
@@ -544,7 +571,10 @@ fun ReaderScreen(
                         onOpenVoiceStudio = { viewModel.openVoiceSheet(true) },
                         onOpenAmbientStudio = { viewModel.openAmbientSheet(true) },
                         onCycleSpeed = { viewModel.cycleSpeechSpeed() },
-                        onRateChange = viewModel::updateSpeechRate
+                        onRateChange = viewModel::updateSpeechRate,
+                        onLookupCaptionWord = { word, lineText ->
+                            viewModel.lookupWordInDictionary(word, lineText, null)
+                        }
                     )
                 }
 
@@ -557,6 +587,7 @@ fun ReaderScreen(
                         offlineVoices = state.ttsState.offlineVoices,
                         isLoadingDeviceVoices = state.ttsState.isLoadingVoices,
                         engineLabel = state.ttsState.engineLabel,
+                        boostReport = state.ttsState.boostReport,
                         ttsError = state.ttsState.errorMessage,
                         onDismissTtsError = viewModel::clearTtsError,
                         preferences = state.preferences,
@@ -566,10 +597,13 @@ fun ReaderScreen(
                         onSelectRawVoice = viewModel::selectRawDeviceVoice,
                         onPreviewDeviceVoice = viewModel::previewDeviceVoice,
                         onDownloadNeuralVoice = viewModel::downloadNeuralVoice,
+                        onRepairNeuralVoice = viewModel::repairNeuralVoice,
                         onCancelNeuralDownload = viewModel::cancelNeuralDownload,
                         onDeleteNeuralVoice = viewModel::deleteNeuralVoice,
-                        onSelectNeuralVoice = viewModel::selectNeuralVoice,
-                        onPreviewNeuralVoice = viewModel::previewNeuralVoice,
+                        onSelectNeuralVoice = { spec, speakerId -> viewModel.selectNeuralVoice(spec, speakerId) },
+                        onPreviewNeuralVoice = { spec, speakerId -> viewModel.previewNeuralVoice(spec, speakerId) },
+                        onSelectNeuralComputeMode = viewModel::setNeuralComputeMode,
+                        onSelectNeuralAccelProvider = viewModel::setNeuralAccelProvider,
                         onRateChange = viewModel::updateSpeechRate,
                         onPitchChange = viewModel::updateSpeechPitch,
                         onToggleLiveCaption = viewModel::toggleLiveCaption,
@@ -626,6 +660,20 @@ fun ReaderScreen(
                         onDismiss = { viewModel.openPageScrubber(false) }
                     )
                 }
+
+                if (state.dictionaryState.isOpen) {
+                    DictionarySheet(
+                        state = state.dictionaryState,
+                        tapWordForDictionary = state.preferences.tapWordForDictionary,
+                        onQueryChange = viewModel::updateDictionarySearchQuery,
+                        onLookupWord = { word ->
+                            viewModel.lookupWordInDictionary(word, null, null)
+                        },
+                        onPronounceWord = viewModel::pronounceDictionaryWord,
+                        onToggleTapWordMode = viewModel::setTapWordForDictionary,
+                        onDismiss = viewModel::dismissDictionary
+                    )
+                }
             }
         }
     }
@@ -662,7 +710,10 @@ private fun PdfPageCard(
     charStart: Int,
     charEnd: Int,
     hasWordRangeTracking: Boolean,
+    highlightedWord: DictionaryWordHighlight?,
+    tapWordForDictionary: Boolean,
     onTapLine: (Int) -> Unit,
+    onLookupWord: (String, PdfLine, IntRange, DictionaryWordHighlight) -> Unit,
     onTapBlank: () -> Unit,
     onDoubleTap: () -> Unit
 ) {
@@ -829,30 +880,39 @@ private fun PdfPageCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(lines) {
+                .pointerInput(lines, tapWordForDictionary) {
                     detectTapGestures(
                         onDoubleTap = { onDoubleTap() },
+                        onLongPress = { offset ->
+                            if (lines.isNotEmpty()) {
+                                val normX = (offset.x / size.width).coerceIn(0f, 1f)
+                                val normY = (offset.y / size.height).coerceIn(0f, 1f)
+                                val resolved = resolveWordAtPoint(pageIndex, lines, normX, normY)
+                                if (resolved != null) {
+                                    onLookupWord(resolved.word, resolved.line, resolved.wordCharRange, resolved.highlight)
+                                }
+                            }
+                        },
                         onTap = { offset ->
                             if (lines.isEmpty()) {
                                 onTapBlank()
                             } else {
                                 val normX = (offset.x / size.width).coerceIn(0f, 1f)
                                 val normY = (offset.y / size.height).coerceIn(0f, 1f)
-                                val hit = lines.firstOrNull { line ->
-                                    normY in (line.topFraction - 0.015f)..(line.bottomFraction + 0.015f) &&
-                                        normX in (line.leftFraction - 0.05f)..(line.rightFraction + 0.05f)
-                                } ?: lines.minByOrNull { line ->
-                                    val midY = (line.topFraction + line.bottomFraction) / 2f
-                                    abs(midY - normY)
-                                }?.takeIf { line ->
-                                    val midY = (line.topFraction + line.bottomFraction) / 2f
-                                    abs(midY - normY) <= 0.03f
-                                }
-
-                                if (hit != null) {
-                                    onTapLine(hit.lineIndex)
+                                if (tapWordForDictionary) {
+                                    val resolved = resolveWordAtPoint(pageIndex, lines, normX, normY)
+                                    if (resolved != null) {
+                                        onLookupWord(resolved.word, resolved.line, resolved.wordCharRange, resolved.highlight)
+                                    } else {
+                                        onTapBlank()
+                                    }
                                 } else {
-                                    onTapBlank()
+                                    val hit = findLineAtPoint(lines, normX, normY)
+                                    if (hit != null) {
+                                        onTapLine(hit.lineIndex)
+                                    } else {
+                                        onTapBlank()
+                                    }
                                 }
                             }
                         }
@@ -1035,6 +1095,32 @@ private fun PdfPageCard(
                 }
             }
 
+            if (highlightedWord != null) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val padX = 3.dp.toPx()
+                    val padY = 2.dp.toPx()
+                    val left = (highlightedWord.leftFraction * w - padX).coerceIn(0f, w)
+                    val right = (highlightedWord.rightFraction * w + padX).coerceIn(left + 4.dp.toPx(), w)
+                    val top = (highlightedWord.topFraction * h - padY).coerceIn(0f, h)
+                    val bottom = (highlightedWord.bottomFraction * h + padY).coerceIn(top + 6.dp.toPx(), h)
+                    drawRoundRect(
+                        color = linerColor.copy(alpha = 0.28f),
+                        topLeft = Offset(left, top),
+                        size = Size(right - left, bottom - top),
+                        cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                    )
+                    drawLine(
+                        color = linerColor,
+                        start = Offset(left, bottom),
+                        end = Offset(right, bottom),
+                        strokeWidth = 2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+
             if (hasLoadedText && lines.isEmpty()) {
                 Surface(
                     modifier = Modifier
@@ -1115,6 +1201,8 @@ private fun ReaderTopToolbar(
                     color = MaterialTheme.colorScheme.primary
                 )
             }
+
+            Spacer(modifier = Modifier.width(6.dp))
 
             // Layout Mode Pill (Scroll vs Page-by-Page)
             Surface(
@@ -1227,7 +1315,8 @@ private fun ReaderBottomPlayerDock(
     onOpenVoiceStudio: () -> Unit,
     onOpenAmbientStudio: () -> Unit,
     onCycleSpeed: () -> Unit,
-    onRateChange: (Float) -> Unit
+    onRateChange: (Float) -> Unit,
+    onLookupCaptionWord: (String, String) -> Unit
 ) {
     val isPlaying = ttsPlaybackState == TtsPlaybackState.PLAYING
     var showSpeedPopup by remember { mutableStateOf(false) }
@@ -1386,11 +1475,33 @@ private fun ReaderBottomPlayerDock(
                             append(displayCaption)
                         }
                     }
+                    var captionLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
                     Text(
                         text = captionAnnotated,
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { captionLayout = it },
+                        modifier = Modifier.pointerInput(displayCaption) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    val layout = captionLayout ?: return@detectTapGestures
+                                    val idx = layout.getOffsetForPosition(offset)
+                                    val word = extractWordAtIndex(displayCaption, idx)
+                                    if (!word.isNullOrBlank()) {
+                                        onLookupCaptionWord(word, displayCaption)
+                                    }
+                                },
+                                onLongPress = { offset ->
+                                    val layout = captionLayout ?: return@detectTapGestures
+                                    val idx = layout.getOffsetForPosition(offset)
+                                    val word = extractWordAtIndex(displayCaption, idx)
+                                    if (!word.isNullOrBlank()) {
+                                        onLookupCaptionWord(word, displayCaption)
+                                    }
+                                }
+                            )
+                        }
                     )
                 }
             }
@@ -1754,6 +1865,88 @@ private fun PageScrubberSheet(
             Spacer(modifier = Modifier.height(8.dp))
         }
     }
+}
+
+private data class ResolvedWordLookup(
+    val word: String,
+    val line: PdfLine,
+    val wordCharRange: IntRange,
+    val highlight: DictionaryWordHighlight
+)
+
+private fun findLineAtPoint(
+    lines: List<PdfLine>,
+    normX: Float,
+    normY: Float
+): PdfLine? {
+    return lines.firstOrNull { line ->
+        normY in (line.topFraction - 0.014f)..(line.bottomFraction + 0.014f) &&
+            normX in (line.leftFraction - 0.016f)..(line.rightFraction + 0.016f)
+    } ?: lines.minByOrNull { line ->
+        val midY = (line.topFraction + line.bottomFraction) / 2f
+        val dy = abs(midY - normY)
+        val dx = when {
+            normX < line.leftFraction -> line.leftFraction - normX
+            normX > line.rightFraction -> normX - line.rightFraction
+            else -> 0f
+        }
+        dy + dx * 0.6f
+    }?.takeIf { line ->
+        val midY = (line.topFraction + line.bottomFraction) / 2f
+        abs(midY - normY) <= 0.032f
+    }
+}
+
+private fun resolveWordAtPoint(
+    pageIndex: Int,
+    lines: List<PdfLine>,
+    normX: Float,
+    normY: Float
+): ResolvedWordLookup? {
+    val line = findLineAtPoint(lines, normX, normY) ?: return null
+    val spans = buildWordSpans(line)
+    if (spans.isEmpty()) return null
+
+    val matchedSpan = spans.firstOrNull { span ->
+        normX in (span.leftFraction - 0.012f)..(span.rightFraction + 0.012f)
+    } ?: spans.minByOrNull { span ->
+        val center = (span.leftFraction + span.rightFraction) / 2f
+        abs(center - normX)
+    }?.takeIf { span ->
+        val center = (span.leftFraction + span.rightFraction) / 2f
+        abs(center - normX) <= 0.08f
+    } ?: return null
+
+    val start = matchedSpan.startChar.coerceIn(0, line.speechText.length)
+    val end = matchedSpan.endChar.coerceIn(start, line.speechText.length)
+    val rawToken = line.speechText.substring(start, end)
+    val cleaned = EnglishLemmatizer.cleanToken(rawToken)
+    if (cleaned.isBlank()) return null
+
+    return ResolvedWordLookup(
+        word = cleaned,
+        line = line,
+        wordCharRange = if (end > start) start until end else 0 until 0,
+        highlight = DictionaryWordHighlight(
+            pageIndex = pageIndex,
+            topFraction = line.topFraction,
+            bottomFraction = line.bottomFraction,
+            leftFraction = matchedSpan.leftFraction,
+            rightFraction = matchedSpan.rightFraction
+        )
+    )
+}
+
+private fun extractWordAtIndex(text: String, offset: Int): String? {
+    if (text.isEmpty()) return null
+    val safeOffset = offset.coerceIn(0, text.lastIndex)
+    var start = safeOffset
+    var end = safeOffset
+    while (start > 0 && !text[start - 1].isWhitespace()) start--
+    while (end < text.length && !text[end].isWhitespace()) end++
+    if (start >= end) return null
+    val cleaned = EnglishLemmatizer.cleanToken(text.substring(start, end))
+    return cleaned.takeIf { it.isNotBlank() }
 }
 
 private data class PdfWordSpan(
